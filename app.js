@@ -7,7 +7,7 @@ const TOAST_DURATION_ERROR = 4500;
 const TOAST_FADE_OUT_DURATION = 220;
 const TAG_MAX_LENGTH = 10;
 const PROFILE_NAME_MAX_LENGTH = 30;
-const PROFILE_NOTES_MAX_LENGTH = 30;
+const PROFILE_NOTES_MAX_LENGTH = 1000;
 
 // =========================================================================
 // UTILITY: HTML ESCAPE
@@ -246,6 +246,12 @@ let ACTIVE_FILTER_OS = 'all';
 let SEARCH_QUERY = '';
 let CURRENT_FP = null;
 let UPTIME_INTERVAL = null;
+let SELECTED_PROXY_META = { id: '', change_ip_url: '' };
+
+function approxDeviceMemory(ramGb, isMobile = false) {
+  if (isMobile) return ramGb >= 8 ? 8 : Math.max(1, ramGb);
+  return Math.min(ramGb, 8);
+}
 
 // DOM Elements - Main
 const tbodyProfiles = document.getElementById('profiles-tbody');
@@ -316,11 +322,22 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Живое переключение языка: словарь уже подменён в i18n.js,
   // здесь перерендериваем весь динамический контент.
   window.addEventListener('hyperion:language-changed', async () => {
-    await loadAllData();
+    const currentOs = document.querySelector('input[name="form-os"]:checked')?.value || 'windows';
+    populateDropdownDictionaries();
+    populateGpuDropdown(currentOs);
+    if (profileModal && profileModal.style.display === 'flex' && modalHeading) {
+      modalHeading.textContent = editProfileId.value ? t('modal.editProfile') : t('modal.newProfile');
+    }
+    if (typeof window.refreshTemplateModalI18n === 'function') {
+      window.refreshTemplateModalI18n();
+    }
+    await Promise.all([checkSystemStatus(), loadAllData()]);
     switchMainView(CURRENT_VIEW);
-    // Тексты блока обновлений (ставятся через t() при проверке)
-    if (CURRENT_UPDATE_INFO && typeof window.checkSettingsUpdates === 'function') {
-      window.checkSettingsUpdates(false);
+    if (CURRENT_INSPECTOR_PROFILE_ID) {
+      refreshInspectorContent();
+    }
+    if (typeof window.renderUpdateStatus === 'function') {
+      window.renderUpdateStatus(LAST_UPDATE_CHECK_RESULT);
     }
   });
 
@@ -368,7 +385,7 @@ async function checkSystemStatus() {
         dot.className = 'status-dot';
         dot.style.backgroundColor = 'var(--accent-rose)';
       }
-      if (label) label.textContent = 'Chrome binary missing';
+      if (label) label.textContent = t('status.chromeMissing');
       if (badge) {
         badge.className = 'badge badge-danger';
         badge.textContent = t('status.notFound');
@@ -392,12 +409,26 @@ async function loadDictionaries() {
   }
 }
 
+function getDictLabel(item) {
+  if (!item) return '';
+  return item.labelKey ? t(item.labelKey) : (item.label || '');
+}
+
 function populateDropdownDictionaries() {
   if (!DICTIONARIES) return;
 
+  const prevValues = {
+    cores: selFpCores.value,
+    ram: selFpRam.value,
+    res: selFpRes.value,
+    tz: selFpTz.value,
+    locale: selFpLocale.value,
+    webrtc: selFpWebrtc.value
+  };
+
   // CPU Cores
   selFpCores.innerHTML = DICTIONARIES.CPU_CORES_LIST.map(c =>
-    `<option value="${c}">${t('modal.cpuCores', {count: c})}</option>`
+    `<option value="${c}">${escapeHtml(t('modal.cpuCores', {count: c}))}</option>`
   ).join('');
 
   // RAM
@@ -407,31 +438,42 @@ function populateDropdownDictionaries() {
 
   // Resolutions
   selFpRes.innerHTML = DICTIONARIES.RESOLUTIONS.map(res =>
-    `<option value="${res.width}x${res.height}">${res.label}</option>`
+    `<option value="${res.width}x${res.height}">${escapeHtml(getDictLabel(res))}</option>`
   ).join('');
 
   // Timezones
   selFpTz.innerHTML = DICTIONARIES.TIMEZONES.map(tz =>
-    `<option value="${tz.id}">${tz.label}</option>`
+    `<option value="${escapeHtml(tz.id)}">${escapeHtml(getDictLabel(tz))}</option>`
   ).join('');
 
   // Locales
   selFpLocale.innerHTML = DICTIONARIES.LOCALES.map(loc =>
-    `<option value="${loc.id}">${loc.label}</option>`
+    `<option value="${escapeHtml(loc.id)}">${escapeHtml(loc.label)}</option>`
   ).join('');
 
   // WebRTC
   selFpWebrtc.innerHTML = DICTIONARIES.WEBRTC_MODES.map(m =>
-    `<option value="${m.id}">${m.label}</option>`
+    `<option value="${escapeHtml(m.id)}">${escapeHtml(getDictLabel(m))}</option>`
   ).join('');
+
+  if (prevValues.cores) selFpCores.value = prevValues.cores;
+  if (prevValues.ram) selFpRam.value = prevValues.ram;
+  if (prevValues.res) selFpRes.value = prevValues.res;
+  if (prevValues.tz) selFpTz.value = prevValues.tz;
+  if (prevValues.locale) selFpLocale.value = prevValues.locale;
+  if (prevValues.webrtc) selFpWebrtc.value = prevValues.webrtc;
 }
 
 function populateGpuDropdown(os) {
   if (!DICTIONARIES || !DICTIONARIES.GPU_PROFILES) return;
+  const prevGpu = selFpGpu.value;
   const list = DICTIONARIES.GPU_PROFILES[os] || DICTIONARIES.GPU_PROFILES.windows;
   selFpGpu.innerHTML = list.map(gpu =>
     `<option value="${escapeHtml(gpu.renderer)}">${escapeHtml(gpu.name)}</option>`
   ).join('');
+  if (prevGpu && Array.from(selFpGpu.options).some(o => o.value === prevGpu)) {
+    selFpGpu.value = prevGpu;
+  }
 }
 
 async function loadAllData() {
@@ -580,19 +622,19 @@ function renderProfiles() {
     const os = p.os || 'windows';
     const osIcon = getOsSvg(os);
     const fp = p.fingerprint || {};
-  const tagsHtml = (p.tags || []).map(tag => `<span class="tag-badge">${escapeHtml(tag)} <span class="tag-remove-x" onclick="removeTagFromProfile('${escapeHtml(p.id)}', '${escapeHtml(tag)}', event)" title="${t('profiles.deleteTag')}">&times;</span></span>`).join('') + `<button class="btn-add-tag-inline" onclick="promptAddTag('${escapeHtml(p.id)}', event)" title="${t('profiles.addTag')}">+</button>`;
+    const tagsHtml = (p.tags || []).map(tag => `<span class="tag-badge">${escapeHtml(tag)} <span class="tag-remove-x" data-action="remove-tag" data-profile-id="${escapeHtml(p.id)}" data-tag="${escapeHtml(tag)}" title="${escapeHtml(t('profiles.deleteTag'))}">&times;</span></span>`).join('') + `<button type="button" class="btn-add-tag-inline" data-action="add-tag" data-profile-id="${escapeHtml(p.id)}" title="${escapeHtml(t('profiles.addTag'))}">+</button>`;
 
     let proxyHtml = `<span class="proxy-direct">${t('profiles.directConnection')}</span>`;
     if (p.proxy && p.proxy.enabled && p.proxy.host) {
       const geo = PROXY_GEO_CACHE.get(p.proxy.host);
       const geoFlag = geo && geo.countryCode ? getCountryFlag(geo.countryCode) + " " + geo.countryCode : "";
-      const rotateBtn = p.proxy.change_ip_url ? `<button class="btn-rotate" onclick="triggerProxyRotate('${escapeHtml(p.id)}', '${escapeHtml(p.proxy.id || '')}', event)" title="${t('proxy.rotateIp')}">🔄 ${t('proxy.rotateIp')}</button>` : '';
+      const rotateBtn = p.proxy.change_ip_url ? `<button type="button" class="btn-rotate" data-action="rotate-proxy" data-profile-id="${escapeHtml(p.id)}" data-proxy-id="${escapeHtml(p.proxy.id || '')}" title="${escapeHtml(t('proxy.rotateIp'))}">🔄 ${escapeHtml(t('proxy.rotateIp'))}</button>` : '';
       proxyHtml = `
         <div class="proxy-meta">
-          <span class="proxy-host">${geoFlag ? geoFlag + " " : ""}${escapeHtml(p.proxy.host)}:${escapeHtml(p.proxy.port || '80')}</span>
+          <span class="proxy-host">${geoFlag ? escapeHtml(geoFlag) + " " : ""}${escapeHtml(p.proxy.host)}:${escapeHtml(p.proxy.port || '80')}</span>
           <span class="proxy-badge">
             <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/></svg>
-            ${(p.proxy.protocol || 'SOCKS5').toUpperCase()}
+            ${escapeHtml((p.proxy.protocol || 'SOCKS5').toUpperCase())}
           </span>
           ${rotateBtn}
         </div>
@@ -601,17 +643,17 @@ function renderProfiles() {
 
     const gpuShort = fp.webgl?.unmasked_renderer
       ? fp.webgl.unmasked_renderer.replace(/ANGLE \(|Direct3D11.*|\(0x[0-9A-Fa-f]+\)/g, '').trim().slice(0, 60)
-      : 'Hardware GPU';
+      : t('profiles.hardwareGpu');
 
     const extCount = (p.extensions || []).length;
     const extHtml = extCount > 0
-      ? `<span class="ext-pill" title="${t('profiles.connectedExtensions', {count: extCount})}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;"><path d="M20.5 11H19V7a2 2 0 0 0-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4a2 2 0 0 0-2 2v4h1.5a2.5 2.5 0 0 1 0 5H2v4a2 2 0 0 0 2 2h4v-1.5a2.5 2.5 0 0 1 5 0V22h4a2 2 0 0 0 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/></svg><span>${t('profiles.extCountShort', {count: extCount})}</span></span>`
+      ? `<span class="ext-pill" title="${escapeHtml(t('profiles.connectedExtensions', {count: extCount}))}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;"><path d="M20.5 11H19V7a2 2 0 0 0-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4a2 2 0 0 0-2 2v4h1.5a2.5 2.5 0 0 1 0 5H2v4a2 2 0 0 0 2 2h4v-1.5a2.5 2.5 0 0 1 5 0V22h4a2 2 0 0 0 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/></svg><span>${escapeHtml(t('profiles.extCountShort', {count: extCount}))}</span></span>`
       : `<span style="color:var(--text-dim); font-size:12px;">—</span>`;
 
     return `
       <tr data-id="${escapeHtml(p.id)}">
         <td>
-          <input type="checkbox" class="profile-row-check" value="${escapeHtml(p.id)}" ${SELECTED_PROFILE_IDS.has(p.id) ? 'checked' : ''} onchange="toggleProfileSelect('${escapeHtml(p.id)}', this.checked)">
+          <input type="checkbox" class="profile-row-check" value="${escapeHtml(p.id)}" ${SELECTED_PROFILE_IDS.has(p.id) ? 'checked' : ''}>
         </td>
         <td>
           <span class="status-pill ${isRunning ? 'running' : 'stopped'}">
@@ -621,14 +663,14 @@ function renderProfiles() {
         </td>
         <td>
           <div class="profile-meta">
-            <div class="os-badge" title="${os}">
+            <div class="os-badge" title="${escapeHtml(os)}">
               ${osIcon}
             </div>
             <div class="profile-info">
-              <span class="profile-name clickable-title" onclick="openProfileInspector('${escapeHtml(p.id)}')" title="${t('profiles.openQuickInspector')}">${escapeHtml(p.name)}</span>
+              <span class="profile-name clickable-title" data-action="open-inspector" data-profile-id="${escapeHtml(p.id)}" title="${escapeHtml(t('profiles.openQuickInspector'))}">${escapeHtml(p.name)}</span>
               ${isRunning
                 ? `<span class="profile-uptime" data-start-time="${p.startTime || Date.now()}">${t('profiles.uptime')}: 00:00</span>`
-                : (p.notes ? `<span class="profile-notes-sub" title="${escapeHtml(p.notes)}">${escapeHtml(p.notes.slice(0, 36))}...</span>` : '')
+                : (p.notes ? `<span class="profile-notes-sub" title="${escapeHtml(p.notes)}">${escapeHtml(p.notes.slice(0, 36))}${p.notes.length > 36 ? '...' : ''}</span>` : '')
               }
             </div>
           </div>
@@ -641,12 +683,12 @@ function renderProfiles() {
         </td>
         <td>
           <div class="fp-cell">
-            <span class="fp-gpu-name" title="${escapeHtml(fp.webgl?.unmasked_renderer || 'Hardware GPU')}">${escapeHtml(gpuShort)}</span>
+            <span class="fp-gpu-name" title="${escapeHtml(fp.webgl?.unmasked_renderer || t('profiles.hardwareGpu'))}">${escapeHtml(gpuShort)}</span>
             <div class="fp-hw-badges">
-              <span class="fp-pill">${fp.hardware?.concurrency || 8} Cores</span>
+              <span class="fp-pill">${escapeHtml(t('profiles.coresShort', {count: fp.hardware?.concurrency || 8}))}</span>
               <span class="fp-pill">${fp.hardware?.memory || 16} GB</span>
               <span class="fp-pill">${fp.screen?.width || 1920}x${fp.screen?.height || 1080}</span>
-              <span class="fp-pill" style="color: var(--accent-emerald);">Canvas Noise</span>
+              <span class="fp-pill" style="color: var(--accent-emerald);">${escapeHtml(t('profiles.canvasNoiseBadge'))}</span>
             </div>
           </div>
         </td>
@@ -656,17 +698,17 @@ function renderProfiles() {
         <td>
           <div class="row-actions">
             ${isRunning ? `
-              <button class="btn btn-stop" onclick="stopProfile('${escapeHtml(p.id)}')">
+              <button type="button" class="btn btn-stop" data-action="stop-profile" data-profile-id="${escapeHtml(p.id)}">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>
                 <span>${t('profiles.stopBtn')}</span>
               </button>
             ` : `
-              <button class="btn btn-start" onclick="startProfile('${escapeHtml(p.id)}')">
+              <button type="button" class="btn btn-start" data-action="start-profile" data-profile-id="${escapeHtml(p.id)}">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
                 <span>${t('profiles.startBtn')}</span>
               </button>
             `}
-            <button class="btn-manage" onclick="openProfileInspector('${escapeHtml(p.id)}')" title="${t('profiles.openControlPanel')}">
+            <button type="button" class="btn-manage" data-action="open-inspector" data-profile-id="${escapeHtml(p.id)}" title="${escapeHtml(t('profiles.openControlPanel'))}">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <line x1="4" y1="21" x2="4" y2="14"/>
                 <line x1="4" y1="10" x2="4" y2="3"/>
@@ -703,7 +745,7 @@ window.startProfile = async (id) => {
       refreshInspectorContent();
     }
   } catch (e) {
-    alert(t('toast.startError') + ': ' + e.message);
+    showToast(`${t('toast.startError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
   }
 };
 
@@ -721,7 +763,7 @@ window.stopProfile = async (id) => {
       refreshInspectorContent();
     }
   } catch (e) {
-    alert(t('toast.stopError') + ': ' + e.message);
+    showToast(`${t('toast.stopError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
   }
 };
 
@@ -732,7 +774,7 @@ window.cloneProfile = async (id) => {
     renderProfiles();
     updateStats();
   } catch (e) {
-    alert(t('toast.cloneError') + ': ' + e.message);
+    showToast(`${t('toast.cloneError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
   }
 };
 
@@ -740,7 +782,7 @@ window.openProfileFolder = async (id) => {
   try {
     await window.hyperion.openProfileFolder(id);
   } catch (e) {
-    alert(t('toast.openFolderError') + ': ' + e.message);
+    showToast(`${t('toast.openFolderError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
   }
 };
 
@@ -764,7 +806,7 @@ window.deleteProfile = async (id) => {
     renderProfiles();
     updateStats();
   } catch (e) {
-    alert(t('toast.deleteError') + ': ' + e.message);
+    showToast(`${t('toast.deleteError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
   }
 };
 
@@ -852,7 +894,7 @@ function refreshInspectorContent() {
   // Hardware Specs
   const gpuShort = fp.webgl?.unmasked_renderer
     ? fp.webgl.unmasked_renderer.replace(/ANGLE \(|Direct3D11.*|\(0x[0-9A-Fa-f]+\)/g, '').trim()
-    : 'Hardware GPU';
+    : t('profiles.hardwareGpu');
   const gpuEl = document.getElementById('inspector-gpu');
   if (gpuEl) {
     gpuEl.textContent = gpuShort;
@@ -861,7 +903,7 @@ function refreshInspectorContent() {
 
   const cpuRamEl = document.getElementById('inspector-cpu-ram');
   if (cpuRamEl) {
-    cpuRamEl.textContent = `${fp.hardware?.concurrency || 8} Cores • ${fp.hardware?.memory || 16} GB RAM`;
+    cpuRamEl.textContent = `${t('profiles.coresShort', {count: fp.hardware?.concurrency || 8})} • ${fp.hardware?.memory || 16} GB RAM`;
   }
 
   const screenEl = document.getElementById('inspector-screen');
@@ -877,7 +919,7 @@ function refreshInspectorContent() {
 
   const uaEl = document.getElementById('inspector-ua');
   if (uaEl) {
-    uaEl.textContent = fp.user_agent || 'Default Chrome UA';
+    uaEl.textContent = fp.user_agent || t('profiles.defaultChromeUa');
     uaEl.title = fp.user_agent || '';
   }
 
@@ -890,24 +932,27 @@ function refreshInspectorContent() {
     const geo = PROXY_GEO_CACHE.get(p.proxy.host);
     const geoFlag = geo && geo.countryCode ? getCountryFlag(geo.countryCode) + ' ' + geo.countryCode : '';
     if (proxyStatusEl) {
-      proxyStatusEl.innerHTML = `<span style="color:#34d399;">● ${(p.proxy.protocol || 'SOCKS5').toUpperCase()}</span> ${geoFlag ? '• ' + geoFlag : ''}`;
+      proxyStatusEl.innerHTML = `<span style="color:#34d399;">● ${escapeHtml((p.proxy.protocol || 'SOCKS5').toUpperCase())}</span> ${geoFlag ? '• ' + escapeHtml(geoFlag) : ''}`;
     }
     if (proxyDetailsEl) {
       proxyDetailsEl.innerHTML = `
-        <div><strong>${t('proxy.hostLabel')}:</strong> ${escapeHtml(p.proxy.host)}:${escapeHtml(p.proxy.port || '80')}</div>
-        ${p.proxy.change_ip_url ? `<div style="margin-top:4px;"><button class="btn-rotate" onclick="triggerProxyRotate('${escapeHtml(p.id)}', '${escapeHtml(p.proxy.id || '')}', event)">🔄 ${t('proxy.rotateIp')}</button></div>` : ''}
+        <div><strong>${escapeHtml(t('proxy.hostLabel'))}:</strong> ${escapeHtml(p.proxy.host)}:${escapeHtml(p.proxy.port || '80')}</div>
+        ${p.proxy.change_ip_url ? `<div style="margin-top:4px;"><button type="button" class="btn-rotate" data-action="rotate-proxy" data-profile-id="${escapeHtml(p.id)}" data-proxy-id="${escapeHtml(p.proxy.id || '')}">🔄 ${escapeHtml(t('proxy.rotateIp'))}</button></div>` : ''}
       `;
     }
     if (btnPing) {
       btnPing.style.display = 'inline-flex';
-      btnPing.outerHTML = `<button type="button" class="btn btn-secondary btn-mini" id="inspector-btn-ping" onclick="inspectorPingProxy()">⚡ ${t('proxy.pingTest')}</button>`;
+      btnPing.className = 'btn btn-secondary btn-mini';
+      btnPing.disabled = false;
+      btnPing.title = t('proxy.pingTest');
+      btnPing.textContent = `⚡ ${t('proxy.pingTest')}`;
     }
   } else {
     if (proxyStatusEl) {
-      proxyStatusEl.innerHTML = `<span style="color:var(--text-dim);">● ${t('profiles.directConnection')}</span>`;
+      proxyStatusEl.innerHTML = `<span style="color:var(--text-dim);">● ${escapeHtml(t('profiles.directConnection'))}</span>`;
     }
     if (proxyDetailsEl) {
-      proxyDetailsEl.innerHTML = t('proxy.notConfiguredDetails');
+      proxyDetailsEl.textContent = t('proxy.notConfiguredDetails');
     }
     if (btnPing) btnPing.style.display = 'none';
   }
@@ -995,24 +1040,34 @@ window.inspectorPingProxy = async () => {
 
   try {
     const res = await window.hyperion.testProxy({
+      protocol: p.proxy.protocol || 'socks5',
       host: p.proxy.host,
-      port: p.proxy.port
+      port: p.proxy.port,
+      user: p.proxy.user || '',
+      pass: p.proxy.pass || ''
     });
 
     const currentBtn = document.getElementById('inspector-btn-ping');
     if (currentBtn) {
+      currentBtn.disabled = false;
       if (res && res.success) {
-        const pingVal = parseInt(res.ping) || 0;
+        const pingVal = parseInt(res.ping, 10) || 0;
         const pingClass = pingVal < 100 ? 'good' : pingVal < 300 ? 'medium' : 'bad';
-        currentBtn.outerHTML = `<span class="ping-badge ${pingClass}" id="inspector-btn-ping" onclick="inspectorPingProxy()" style="cursor:pointer;" title="${t('proxy.clickToRetest')}">⚡ ${pingVal}ms</span>`;
+        currentBtn.className = `ping-badge ${pingClass}`;
+        currentBtn.title = t('proxy.clickToRetest');
+        currentBtn.textContent = `⚡ ${pingVal}ms`;
       } else {
-        currentBtn.outerHTML = `<span class="ping-badge bad" id="inspector-btn-ping" onclick="inspectorPingProxy()" style="cursor:pointer;" title="${escapeHtml(res?.error || t('toast.error'))}">⚡ ${t('proxy.pingError')}</span>`;
+        currentBtn.className = 'ping-badge bad';
+        currentBtn.title = res?.error || t('toast.error');
+        currentBtn.textContent = `⚡ ${t('proxy.pingError')}`;
       }
     }
   } catch (err) {
     const currentBtn = document.getElementById('inspector-btn-ping');
     if (currentBtn) {
       currentBtn.disabled = false;
+      currentBtn.className = 'btn btn-secondary btn-mini';
+      currentBtn.title = t('proxy.pingTest');
       currentBtn.textContent = `⚡ ${t('proxy.pingTest')}`;
     }
   }
@@ -1044,7 +1099,7 @@ function renderProxies() {
         <td>
           <span class="proxy-badge">
             <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/></svg>
-            ${(px.protocol || 'SOCKS5').toUpperCase()}
+            ${escapeHtml((px.protocol || 'SOCKS5').toUpperCase())}
           </span>
         </td>
         <td>
@@ -1061,10 +1116,10 @@ function renderProxies() {
         </td>
         <td>
           <div class="row-actions">
-            <button class="btn btn-secondary" style="padding:4px 10px; font-size:11.5px;" onclick="testSingleProxy('${escapeHtml(px.id)}')">
+            <button type="button" class="btn btn-secondary" style="padding:4px 10px; font-size:11.5px;" data-action="test-proxy" data-proxy-id="${escapeHtml(px.id)}">
               ${t('proxy.checkBtn')}
             </button>
-            <button class="btn-icon" onclick="deleteProxy('${escapeHtml(px.id)}')" title="${t('proxy.deleteBtn')}" style="color:var(--accent-rose);">
+            <button type="button" class="btn-icon" data-action="delete-proxy" data-proxy-id="${escapeHtml(px.id)}" title="${escapeHtml(t('proxy.deleteBtn'))}" style="color:var(--accent-rose);">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <polyline points="3 6 5 6 21 6"/>
                 <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
@@ -1130,7 +1185,7 @@ function renderTemplates() {
           <div style="display:flex; align-items:center; gap:6px;">
             <div class="os-badge">${getOsSvg(tpl.os)}</div>
             ${isCustom ? `
-              <button class="btn-icon" onclick="deleteCustomTemplate('${escapeHtml(tpl.id)}')" title="${t('tpl.deleteTemplateTitle')}" style="color:var(--accent-rose);">
+              <button type="button" class="btn-icon" data-action="delete-template" data-template-id="${escapeHtml(tpl.id)}" title="${escapeHtml(t('tpl.deleteTemplateTitle'))}" style="color:var(--accent-rose);">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <polyline points="3 6 5 6 21 6"/>
                   <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
@@ -1141,11 +1196,11 @@ function renderTemplates() {
         </div>
         <div class="tpl-specs">
           <div class="tpl-spec-item">${t('tpl.gpuLabel')}: <strong>${escapeHtml(tpl.gpu)}</strong></div>
-          <div class="tpl-spec-item">CPU / RAM: <strong>${t('tpl.coresAndRam', {cores: tpl.cores, ram: tpl.ram})}</strong></div>
-          <div class="tpl-spec-item">${t('tpl.resolutionLabel')}: <strong>${tpl.res}</strong></div>
-          ${tpl.tz ? `<div class="tpl-spec-item">Timezone: <strong>${tpl.tz}</strong></div>` : ''}
+          <div class="tpl-spec-item">CPU / RAM: <strong>${escapeHtml(t('tpl.coresAndRam', {cores: tpl.cores, ram: tpl.ram}))}</strong></div>
+          <div class="tpl-spec-item">${t('tpl.resolutionLabel')}: <strong>${escapeHtml(tpl.res)}</strong></div>
+          ${tpl.tz ? `<div class="tpl-spec-item">${escapeHtml(t('tpl.timezoneLabel'))}: <strong>${escapeHtml(tpl.tz === 'auto' ? t('tpl.tzAuto') : tpl.tz)}</strong></div>` : ''}
         </div>
-        <button class="btn btn-secondary" style="width:100%; margin-top:8px;" onclick="applyTemplateToNewProfile('${escapeHtml(tpl.id)}')">
+        <button type="button" class="btn btn-secondary" style="width:100%; margin-top:8px;" data-action="apply-template" data-template-id="${escapeHtml(tpl.id)}">
           ${t('tpl.createProfileFromTpl')}
         </button>
       </div>
@@ -1243,7 +1298,7 @@ function renderExtensions() {
   } else {
     installedGrid.innerHTML = EXTENSIONS.installed.map(ext => `
       <div class="ext-card">
-        <div class="ext-icon">${ext.icon || '🧩'}</div>
+        <div class="ext-icon">${escapeHtml(ext.icon || '🧩')}</div>
         <div class="ext-info">
           <div class="ext-title-row">
             <span class="ext-name">${escapeHtml(ext.name)}</span>
@@ -1251,7 +1306,7 @@ function renderExtensions() {
           </div>
           <p class="ext-desc">${escapeHtml(ext.description)}</p>
           <div class="ext-footer">
-            <button class="btn btn-secondary" style="color:var(--accent-rose); font-size:11.5px; padding:4px 10px;" onclick="deleteExtension('${escapeHtml(ext.id)}')">
+            <button type="button" class="btn btn-secondary" style="color:var(--accent-rose); font-size:11.5px; padding:4px 10px;" data-action="delete-extension" data-ext-id="${escapeHtml(ext.id)}">
               ${t('ext.deleteBtn')}
             </button>
           </div>
@@ -1267,22 +1322,25 @@ function renderExtensions() {
 
   catalogGrid.innerHTML = filteredCatalog.map(cat => {
     const isInstalled = EXTENSIONS.installed.some(e => e.id === cat.id);
+    const catLabel = ['Utility', 'Crypto', 'Security', 'Traffic'].includes(cat.category)
+      ? t('ext.cat.' + cat.category)
+      : cat.category;
     return `
       <div class="ext-card">
-        <div class="ext-icon">${cat.icon || '🧩'}</div>
+        <div class="ext-icon">${escapeHtml(cat.icon || '🧩')}</div>
         <div class="ext-info">
           <div class="ext-title-row">
             <span class="ext-name">${escapeHtml(cat.name)}</span>
-            <span class="ext-ver">${cat.category}</span>
+            <span class="ext-ver">${escapeHtml(catLabel)}</span>
           </div>
           <p class="ext-desc">${escapeHtml(cat.description)}</p>
           <div class="ext-footer">
             ${isInstalled ? `
-              <button class="btn btn-secondary" disabled style="font-size:11.5px; padding:4px 10px; color:var(--accent-emerald);">
+              <button type="button" class="btn btn-secondary" disabled style="font-size:11.5px; padding:4px 10px; color:var(--accent-emerald);">
                 ${t('ext.installed')}
               </button>
             ` : `
-              <button class="btn btn-primary" id="btn-inst-${escapeHtml(cat.id)}" style="font-size:11.5px; padding:4px 12px;" onclick="installCatalogExtension('${escapeHtml(cat.id)}')">
+              <button type="button" class="btn btn-primary" id="btn-inst-${escapeHtml(cat.id)}" style="font-size:11.5px; padding:4px 12px;" data-action="install-extension" data-ext-id="${escapeHtml(cat.id)}">
                 ${t('ext.installBtn')}
               </button>
             `}
@@ -1305,14 +1363,14 @@ window.installCatalogExtension = async (extId) => {
     if (res.success) {
       await loadExtensions();
     } else {
-      alert(t('ext.installError') + ': ' + res.error);
+      showToast(`${t('ext.installError')}: ${res.error}`, 'error', TOAST_DURATION_ERROR);
       if (btn) {
         btn.textContent = t('ext.installBtn');
         btn.disabled = false;
       }
     }
   } catch (e) {
-    alert(t('toast.error') + ': ' + e.message);
+    showToast(`${t('toast.error')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
     if (btn) {
       btn.textContent = t('ext.installBtn');
       btn.disabled = false;
@@ -1441,12 +1499,19 @@ function openCreateModal() {
   formStartUrl.value = '';
   formStartUrl.placeholder = SETTINGS.default_url || 'https://google.com';
 
+  const folderSel = document.getElementById('form-folder-select');
+  if (folderSel) {
+    folderSel.value = (CURRENT_FOLDER && CURRENT_FOLDER !== 'Все профили') ? CURRENT_FOLDER : '';
+  }
+
   document.querySelector('input[name="form-os"][value="windows"]').checked = true;
   populateGpuDropdown('windows');
 
+  SELECTED_PROXY_META = { id: '', change_ip_url: '' };
   formProxyEnabled.checked = false;
   proxyFields.style.display = 'none';
   populateSavedProxiesSelect();
+  formSavedProxySelect.value = '';
 
   formProxyHost.value = '';
   formProxyPort.value = '';
@@ -1485,6 +1550,11 @@ window.editProfile = (id) => {
   formStartUrl.value = p.fingerprint?.start_url || '';
   formStartUrl.placeholder = SETTINGS.default_url || 'https://google.com';
 
+  const folderSel = document.getElementById('form-folder-select');
+  if (folderSel) {
+    folderSel.value = p.folder || '';
+  }
+
   const os = p.os || 'windows';
   const osRadio = document.querySelector(`input[name="form-os"][value="${os}"]`);
   if (osRadio) osRadio.checked = true;
@@ -1499,9 +1569,16 @@ window.editProfile = (id) => {
     formProxyPort.value = p.proxy.port || '';
     formProxyUser.value = p.proxy.user || '';
     formProxyPass.value = p.proxy.pass || '';
+    SELECTED_PROXY_META = {
+      id: p.proxy.id || '',
+      change_ip_url: p.proxy.change_ip_url || ''
+    };
+    formSavedProxySelect.value = (p.proxy.id && PROXIES.some(x => x.id === p.proxy.id)) ? p.proxy.id : '';
   } else {
     formProxyEnabled.checked = false;
     proxyFields.style.display = 'none';
+    SELECTED_PROXY_META = { id: '', change_ip_url: '' };
+    formSavedProxySelect.value = '';
   }
 
   CURRENT_FP = p.fingerprint;
@@ -1515,9 +1592,9 @@ window.editProfile = (id) => {
 };
 
 function populateSavedProxiesSelect() {
-  formSavedProxySelect.innerHTML = `<option value="">— ${t('modal.manualProxyInput')} —</option>` +
+  formSavedProxySelect.innerHTML = `<option value="">— ${escapeHtml(t('modal.manualProxyInput'))} —</option>` +
     PROXIES.map(px => `
-      <option value="${px.id}">${escapeHtml(px.title || `${px.host}:${px.port}`)} (${px.protocol.toUpperCase()})</option>
+      <option value="${escapeHtml(px.id)}">${escapeHtml(px.title || `${px.host}:${px.port}`)} (${escapeHtml((px.protocol || 'socks5').toUpperCase())})</option>
     `).join('');
 }
 
@@ -1535,8 +1612,8 @@ function renderProfileExtensionsSelector(selectedIds = []) {
     const isChecked = selectedIds.includes(ext.id);
     return `
       <label class="ext-selector-item">
-        <input type="checkbox" class="profile-ext-checkbox" value="${ext.id}" ${isChecked ? 'checked' : ''}>
-        <span style="font-size:20px;">${ext.icon || '🧩'}</span>
+        <input type="checkbox" class="profile-ext-checkbox" value="${escapeHtml(ext.id)}" ${isChecked ? 'checked' : ''}>
+        <span style="font-size:20px;">${escapeHtml(ext.icon || '🧩')}</span>
         <div style="flex:1;">
           <strong style="color:#fff; font-size:13px;">${escapeHtml(ext.name)}</strong>
           <div style="font-size:11px; color:var(--text-dim);">${escapeHtml(ext.description)}</div>
@@ -1589,33 +1666,56 @@ function applyFingerprintToDropdowns(fp) {
   // Toggles
   fpToggleCanvas.checked = fp.canvas_noise !== false;
   fpToggleAudio.checked = fp.audio_noise !== false;
-  fpToggleDnt.checked = fp.do_not_track !== '0';
+  fpToggleDnt.checked = fp.do_not_track === '1';
 }
 
 function syncFingerprintFromDropdowns() {
   if (!CURRENT_FP) return;
 
-  const [w, h] = selFpRes.value.split('x').map(x => parseInt(x) || 1920);
+  const os = document.querySelector('input[name="form-os"]:checked')?.value || CURRENT_FP.os || 'windows';
+  const isMobile = os === 'android' || os === 'ios';
+  const [w, h] = selFpRes.value.split('x').map(x => parseInt(x, 10) || 1920);
   const selectedGpuText = selFpGpu.value;
+  const ram = parseInt(selFpRam.value, 10) || 16;
 
   CURRENT_FP.hardware = {
-    concurrency: parseInt(selFpCores.value) || 8,
-    memory: parseInt(selFpRam.value) || 16
+    ...(CURRENT_FP.hardware || {}),
+    concurrency: parseInt(selFpCores.value, 10) || 8,
+    memory: ram,
+    device_memory: approxDeviceMemory(ram, isMobile)
   };
 
+  const prevScreen = CURRENT_FP.screen || {};
+  const resChanged = w !== prevScreen.width || h !== prevScreen.height;
+  const availOffset = isMobile ? 0 : os === 'macos' ? 93 : 40;
   CURRENT_FP.screen = {
-    ...CURRENT_FP.screen,
+    ...prevScreen,
     width: w,
     height: h,
-    avail_width: w,
-    avail_height: h - 40
+    avail_width: resChanged || !prevScreen.avail_width ? w : prevScreen.avail_width,
+    avail_height: resChanged || !prevScreen.avail_height ? Math.max(100, h - availOffset) : prevScreen.avail_height
   };
 
-  CURRENT_FP.webgl = {
-    ...CURRENT_FP.webgl,
-    unmasked_renderer: selectedGpuText,
-    renderer: selectedGpuText
-  };
+  const gpuList = DICTIONARIES?.GPU_PROFILES?.[os] || [];
+  const gpuEntry = gpuList.find(g => g.renderer === selectedGpuText);
+  const prevWebgl = CURRENT_FP.webgl || {};
+  if (gpuEntry) {
+    CURRENT_FP.webgl = {
+      ...prevWebgl,
+      unmasked_vendor: gpuEntry.vendor || prevWebgl.unmasked_vendor,
+      unmasked_renderer: gpuEntry.renderer,
+      vendor: gpuEntry.gl_vendor || gpuEntry.vendor || prevWebgl.vendor,
+      renderer: gpuEntry.gl_renderer || gpuEntry.renderer,
+      preset: gpuEntry.preset !== undefined ? gpuEntry.preset : null
+    };
+  } else {
+    CURRENT_FP.webgl = {
+      ...prevWebgl,
+      unmasked_renderer: selectedGpuText,
+      renderer: selectedGpuText,
+      preset: prevWebgl.unmasked_renderer === selectedGpuText ? (prevWebgl.preset ?? null) : null
+    };
+  }
 
   CURRENT_FP.timezone = selFpTz.value;
   CURRENT_FP.locale = selFpLocale.value;
@@ -1623,7 +1723,11 @@ function syncFingerprintFromDropdowns() {
   CURRENT_FP.user_agent = fpUa.value;
   CURRENT_FP.canvas_noise = fpToggleCanvas.checked;
   CURRENT_FP.audio_noise = fpToggleAudio.checked;
-  CURRENT_FP.do_not_track = fpToggleDnt.checked ? '1' : '0';
+  if (fpToggleDnt.checked) {
+    CURRENT_FP.do_not_track = '1';
+  } else {
+    delete CURRENT_FP.do_not_track;
+  }
   CURRENT_FP.start_url = formStartUrl.value.trim();
 }
 
@@ -1650,6 +1754,138 @@ function switchTab(tabName) {
 // EVENT LISTENERS INITIALIZATION
 // =========================================================================
 function initEventListeners() {
+
+  // QUICK PRESETS STRIP (CSP-safe replacement for inline onclick)
+  document.querySelectorAll('.preset-card[data-preset]').forEach(card => {
+    card.addEventListener('click', () => {
+      window.applyQuickPreset(card.getAttribute('data-preset'));
+    });
+  });
+
+  // INSPECTOR DRAWER CONTROLS & DELEGATION
+  document.getElementById('inspector-backdrop')?.addEventListener('click', () => window.closeProfileInspector());
+  document.getElementById('inspector-btn-close')?.addEventListener('click', () => window.closeProfileInspector());
+
+  const inspectorDrawer = document.getElementById('profile-inspector-drawer');
+  if (inspectorDrawer) {
+    inspectorDrawer.addEventListener('click', (e) => {
+      const rotateBtn = e.target.closest('[data-action="rotate-proxy"]');
+      if (rotateBtn) {
+        window.triggerProxyRotate(rotateBtn.dataset.profileId, rotateBtn.dataset.proxyId, e);
+        return;
+      }
+      const actionBtn = e.target.closest('[data-inspector-action]');
+      if (!actionBtn) return;
+      const action = actionBtn.getAttribute('data-inspector-action');
+      switch (action) {
+        case 'toggle-run': window.inspectorToggleRun(); break;
+        case 'edit': window.inspectorEditProfile(); break;
+        case 'cookies': window.inspectorOpenCookies(); break;
+        case 'warmup': window.inspectorOpenWarmupRobot(); break;
+        case 'clone': window.inspectorCloneProfile(); break;
+        case 'export': window.inspectorExportProfile(); break;
+        case 'folder': window.inspectorOpenFolder(); break;
+        case 'delete': window.inspectorDeleteProfile(); break;
+        case 'ping-proxy': window.inspectorPingProxy(); break;
+      }
+    });
+  }
+
+  // PROFILES TABLE DELEGATION
+  if (tbodyProfiles) {
+    tbodyProfiles.addEventListener('change', (e) => {
+      const cb = e.target.closest('.profile-row-check');
+      if (cb) {
+        window.toggleProfileSelect(cb.value, cb.checked);
+      }
+    });
+
+    tbodyProfiles.addEventListener('click', (e) => {
+      const el = e.target.closest('[data-action]');
+      if (!el) return;
+      const action = el.dataset.action;
+      const profileId = el.dataset.profileId;
+      switch (action) {
+        case 'remove-tag':
+          window.removeTagFromProfile(profileId, el.dataset.tag, e);
+          break;
+        case 'add-tag':
+          window.promptAddTag(profileId, e);
+          break;
+        case 'rotate-proxy':
+          window.triggerProxyRotate(profileId, el.dataset.proxyId, e);
+          break;
+        case 'open-inspector':
+          window.openProfileInspector(profileId);
+          break;
+        case 'start-profile':
+          window.startProfile(profileId);
+          break;
+        case 'stop-profile':
+          window.stopProfile(profileId);
+          break;
+      }
+    });
+  }
+
+  // PROXIES TABLE DELEGATION
+  if (tbodyProxies) {
+    tbodyProxies.addEventListener('click', (e) => {
+      const el = e.target.closest('[data-action]');
+      if (!el) return;
+      if (el.dataset.action === 'test-proxy') {
+        window.testSingleProxy(el.dataset.proxyId);
+      } else if (el.dataset.action === 'delete-proxy') {
+        window.deleteProxy(el.dataset.proxyId);
+      }
+    });
+  }
+
+  // TEMPLATES GRID DELEGATION
+  const templatesGrid = document.getElementById('templates-grid');
+  if (templatesGrid) {
+    templatesGrid.addEventListener('click', (e) => {
+      const el = e.target.closest('[data-action]');
+      if (!el) return;
+      if (el.dataset.action === 'delete-template') {
+        window.deleteCustomTemplate(el.dataset.templateId);
+      } else if (el.dataset.action === 'apply-template') {
+        window.applyTemplateToNewProfile(el.dataset.templateId);
+      }
+    });
+  }
+
+  // EXTENSIONS GRIDS DELEGATION
+  const installedExtGrid = document.getElementById('installed-ext-grid');
+  if (installedExtGrid) {
+    installedExtGrid.addEventListener('click', (e) => {
+      const el = e.target.closest('[data-action="delete-extension"]');
+      if (el) window.deleteExtension(el.dataset.extId);
+    });
+  }
+  const catalogExtGrid = document.getElementById('catalog-ext-grid');
+  if (catalogExtGrid) {
+    catalogExtGrid.addEventListener('click', (e) => {
+      const el = e.target.closest('[data-action="install-extension"]');
+      if (el) window.installCatalogExtension(el.dataset.extId);
+    });
+  }
+
+  // FOLDER PILLS DELEGATION
+  const folderPillsList = document.getElementById('folder-pills-list');
+  if (folderPillsList) {
+    folderPillsList.addEventListener('click', (e) => {
+      const delBtn = e.target.closest('[data-action="delete-folder"]');
+      if (delBtn) {
+        window.deleteFolder(delBtn.dataset.folder, e);
+        return;
+      }
+      const selBtn = e.target.closest('[data-action="select-folder"]');
+      if (selBtn) {
+        window.toggleSelectFolder(selBtn.dataset.folder);
+      }
+    });
+  }
 
   // INSPECTOR DRAWER NOTES AUTO-SAVE
   const notesArea = document.getElementById('inspector-notes-input');
@@ -1687,7 +1923,7 @@ function initEventListeners() {
               }
             }
             if (noteSub) {
-              noteSub.textContent = newNotes ? `${newNotes.slice(0, 36)}...` : '';
+              noteSub.textContent = newNotes ? `${newNotes.slice(0, 36)}${newNotes.length > 36 ? '...' : ''}` : '';
               noteSub.title = newNotes;
             }
           }
@@ -1867,15 +2103,26 @@ function initEventListeners() {
   // Saved proxy selection
   formSavedProxySelect.addEventListener('change', (e) => {
     const pxId = e.target.value;
-    if (!pxId) return;
+    if (!pxId) {
+      SELECTED_PROXY_META = { id: '', change_ip_url: '' };
+      return;
+    }
     const px = PROXIES.find(x => x.id === pxId);
     if (px) {
+      SELECTED_PROXY_META = { id: px.id || '', change_ip_url: px.change_ip_url || '' };
       formProxyProto.value = px.protocol || 'socks5';
       formProxyHost.value = px.host || '';
       formProxyPort.value = px.port || '';
       formProxyUser.value = px.user || '';
       formProxyPass.value = px.pass || '';
     }
+  });
+
+  [formProxyProto, formProxyHost, formProxyPort].forEach(el => {
+    el.addEventListener('input', () => {
+      SELECTED_PROXY_META = { id: '', change_ip_url: '' };
+      formSavedProxySelect.value = '';
+    });
   });
 
   // Proxy test
@@ -1891,7 +2138,13 @@ function initEventListeners() {
     proxyTestResult.className = 'proxy-test-result';
     proxyTestResult.textContent = t('proxy.checking');
 
-    const res = await window.hyperion.testProxy({ host, port });
+    const res = await window.hyperion.testProxy({
+      protocol: formProxyProto.value || 'socks5',
+      host,
+      port,
+      user: formProxyUser.value.trim(),
+      pass: formProxyPass.value.trim()
+    });
     if (res.success) {
       proxyTestResult.className = 'proxy-test-result success';
       proxyTestResult.textContent = t('proxy.testSuccessPing', {ping: res.ping});
@@ -1901,7 +2154,6 @@ function initEventListeners() {
     }
   });
 
-  
   // Live tag input limiter (max TAG_MAX_LENGTH chars per individual tag)
   formTags.addEventListener('input', () => {
     const raw = formTags.value;
@@ -1922,7 +2174,7 @@ function initEventListeners() {
   document.getElementById('btn-modal-save').addEventListener('click', async () => {
     const name = formName.value.trim().slice(0, PROFILE_NAME_MAX_LENGTH);
     if (!name) {
-      alert(t('modal.enterProfileName', {max: PROFILE_NAME_MAX_LENGTH}));
+      showToast(t('modal.enterProfileName', {max: PROFILE_NAME_MAX_LENGTH}), 'warning');
       return;
     }
 
@@ -1931,6 +2183,7 @@ function initEventListeners() {
       .map(t => t.trim().replace(/^#/, '').slice(0, TAG_MAX_LENGTH))
       .filter(Boolean);
     const notes = formNotes.value.trim().slice(0, PROFILE_NOTES_MAX_LENGTH);
+    const folder = document.getElementById('form-folder-select')?.value || null;
 
     let proxy = null;
     if (formProxyEnabled.checked) {
@@ -1942,6 +2195,8 @@ function initEventListeners() {
         user: formProxyUser.value.trim(),
         pass: formProxyPass.value.trim()
       };
+      if (SELECTED_PROXY_META.id) proxy.id = SELECTED_PROXY_META.id;
+      if (SELECTED_PROXY_META.change_ip_url) proxy.change_ip_url = SELECTED_PROXY_META.change_ip_url;
     }
 
     // Selected extensions
@@ -1959,6 +2214,7 @@ function initEventListeners() {
           os,
           tags,
           notes,
+          folder,
           proxy,
           extensions: selectedExts,
           fingerprint: CURRENT_FP
@@ -1976,6 +2232,7 @@ function initEventListeners() {
           os,
           tags,
           notes,
+          folder,
           proxy,
           extensions: selectedExts,
           fingerprint: CURRENT_FP
@@ -1992,7 +2249,7 @@ function initEventListeners() {
       await loadFolders();
       await loadProfiles();
     } catch (e) {
-      alert(t('toast.saveError') + ': ' + e.message);
+      showToast(`${t('toast.saveError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
     }
   });
 
@@ -2014,7 +2271,7 @@ function initEventListeners() {
     const host = document.getElementById('modal-proxy-host').value.trim();
     const port = document.getElementById('modal-proxy-port').value.trim();
     if (!host || !port) {
-      alert(t('proxy.specifyHostAndPort'));
+      showToast(t('proxy.specifyHostAndPort'), 'warning');
       return;
     }
     const proto = document.getElementById('modal-proxy-proto').value;
@@ -2052,7 +2309,7 @@ function initEventListeners() {
     const raw = document.getElementById('import-proxy-textarea').value.trim();
     if (!raw) return;
     const res = await window.hyperion.importProxies(raw);
-    alert(t('proxy.proxiesImported', {count: res.count}));
+    showToast(t('proxy.proxiesImported', {count: res.count}), 'success');
     importProxiesModal.style.display = 'none';
     document.getElementById('import-proxy-textarea').value = '';
     await loadProxies();
@@ -2069,18 +2326,45 @@ function initEventListeners() {
   const tplSelectLocale = document.getElementById('tpl-select-locale');
   const tplSelectWebrtc = document.getElementById('tpl-select-webrtc');
 
-  function populateTemplateModalFields(os) {
+  function populateTemplateModalFields(os, preserveSelections = false) {
     if (!DICTIONARIES) return;
+    const prev = preserveSelections ? {
+      gpu: tplSelectGpu.value,
+      cores: tplSelectCores.value,
+      ram: tplSelectRam.value,
+      res: tplSelectRes.value,
+      tz: tplSelectTz.value,
+      locale: tplSelectLocale.value,
+      webrtc: tplSelectWebrtc.value
+    } : null;
+
     const gpus = DICTIONARIES.GPU_PROFILES[os] || DICTIONARIES.GPU_PROFILES.windows;
     tplSelectGpu.innerHTML = gpus.map(g => `<option value="${escapeHtml(g.name)}">${escapeHtml(g.name)}</option>`).join('');
 
-    tplSelectCores.innerHTML = DICTIONARIES.CPU_CORES_LIST.map(c => `<option value="${c}">${t('tpl.coresOption', {count: c})}</option>`).join('');
+    tplSelectCores.innerHTML = DICTIONARIES.CPU_CORES_LIST.map(c => `<option value="${c}">${escapeHtml(t('tpl.coresOption', {count: c}))}</option>`).join('');
     tplSelectRam.innerHTML = DICTIONARIES.RAM_LIST.map(r => `<option value="${r}">${r} GB</option>`).join('');
-    tplSelectRes.innerHTML = DICTIONARIES.RESOLUTIONS.map(r => `<option value="${r.width}x${r.height}">${r.label}</option>`).join('');
-    tplSelectTz.innerHTML = DICTIONARIES.TIMEZONES.map(t => `<option value="${t.id}">${t.label}</option>`).join('');
-    tplSelectLocale.innerHTML = DICTIONARIES.LOCALES.map(l => `<option value="${l.id}">${l.label}</option>`).join('');
-    tplSelectWebrtc.innerHTML = DICTIONARIES.WEBRTC_MODES.map(w => `<option value="${w.id}">${w.label}</option>`).join('');
+    tplSelectRes.innerHTML = DICTIONARIES.RESOLUTIONS.map(r => `<option value="${r.width}x${r.height}">${escapeHtml(getDictLabel(r))}</option>`).join('');
+    tplSelectTz.innerHTML = DICTIONARIES.TIMEZONES.map(tz => `<option value="${escapeHtml(tz.id)}">${escapeHtml(getDictLabel(tz))}</option>`).join('');
+    tplSelectLocale.innerHTML = DICTIONARIES.LOCALES.map(l => `<option value="${escapeHtml(l.id)}">${escapeHtml(l.label)}</option>`).join('');
+    tplSelectWebrtc.innerHTML = DICTIONARIES.WEBRTC_MODES.map(w => `<option value="${escapeHtml(w.id)}">${escapeHtml(getDictLabel(w))}</option>`).join('');
+
+    if (prev) {
+      if (prev.gpu) tplSelectGpu.value = prev.gpu;
+      if (prev.cores) tplSelectCores.value = prev.cores;
+      if (prev.ram) tplSelectRam.value = prev.ram;
+      if (prev.res) tplSelectRes.value = prev.res;
+      if (prev.tz) tplSelectTz.value = prev.tz;
+      if (prev.locale) tplSelectLocale.value = prev.locale;
+      if (prev.webrtc) tplSelectWebrtc.value = prev.webrtc;
+    }
   }
+
+  window.refreshTemplateModalI18n = () => {
+    if (createTemplateModal && createTemplateModal.style.display === 'flex') {
+      const tplOs = document.querySelector('input[name="tpl-os"]:checked')?.value || 'windows';
+      populateTemplateModalFields(tplOs, true);
+    }
+  };
 
   document.getElementById('btn-open-create-template').addEventListener('click', () => {
     tplInputName.value = t('tpl.defaultTemplateName', {num: TEMPLATES.length + 1});
@@ -2105,7 +2389,7 @@ function initEventListeners() {
   document.getElementById('btn-save-new-template').addEventListener('click', async () => {
     const name = tplInputName.value.trim();
     if (!name) {
-      alert(t('tpl.enterTemplateName'));
+      showToast(t('tpl.enterTemplateName'), 'warning');
       return;
     }
     const os = document.querySelector('input[name="tpl-os"]:checked')?.value || 'windows';
@@ -2133,8 +2417,6 @@ function initEventListeners() {
     await loadTemplates();
   });
 
-  // EXTENSIONS UNPACKED FOLDER PICKER
-  
   // EXTENSION CATEGORY FILTERS & CUSTOM INSTALL
   document.querySelectorAll('[data-ext-cat]').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -2151,7 +2433,7 @@ function initEventListeners() {
       const input = document.getElementById('input-custom-ext-id');
       const val = input.value.trim();
       if (!val) {
-        alert(t('ext.enterIdOrUrl'));
+        showToast(t('ext.enterIdOrUrl'), 'warning');
         return;
       }
       btnInstallCustom.textContent = t('ext.loading');
@@ -2162,14 +2444,14 @@ function initEventListeners() {
           input.value = '';
           await loadExtensions();
         } else {
-          alert(t('ext.installError') + ': ' + (res.error || t('ext.checkIdOrInternet')));
+          showToast(`${t('ext.installError')}: ${res.error || t('ext.checkIdOrInternet')}`, 'error', TOAST_DURATION_ERROR);
         }
       } catch (e) {
-        alert(t('toast.error') + ': ' + e.message);
+        showToast(`${t('toast.error')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
       } finally {
         btnInstallCustom.innerHTML = `
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          <span>${t('ext.installByUrlOrId')}</span>
+          <span>${escapeHtml(t('ext.installByUrlOrId'))}</span>
         `;
         btnInstallCustom.disabled = false;
       }
@@ -2180,11 +2462,11 @@ function initEventListeners() {
     try {
       const res = await window.hyperion.pickExtensionFolder();
       if (res && res.success) {
-        alert(t('ext.extensionConnected', {name: res.extension.name}));
+        showToast(t('ext.extensionConnected', {name: res.extension.name}), 'success');
         await loadExtensions();
       }
     } catch (e) {
-      alert(t('ext.connectError') + ': ' + e.message);
+      showToast(`${t('ext.connectError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
     }
   });
 
@@ -2209,7 +2491,7 @@ function initEventListeners() {
     const api = window.hyperion;
     const res = await api.exportBackup();
     if (res.success) {
-      alert(t('settings.backupSaved', {path: res.filePath}));
+      showToast(t('settings.backupSaved', {path: res.filePath}), 'success');
     }
   });
 
@@ -2225,13 +2507,13 @@ function initEventListeners() {
       const api = window.hyperion;
       const res = await api.importBackup();
       if (res && res.success) {
-        alert(t('settings.backupRestored', {profiles: res.profilesCount || 0, proxies: res.proxiesCount || 0}));
+        showToast(t('settings.backupRestored', {profiles: res.profilesCount || 0, proxies: res.proxiesCount || 0}), 'success');
         await loadAllData();
-      } else if (res && res.error && res.error !== 'Отменено') {
-        alert(t('settings.restoreError') + ': ' + res.error);
+      } else if (res && !res.canceled && res.error && res.error !== 'Отменено') {
+        showToast(`${t('settings.restoreError')}: ${res.error}`, 'error', TOAST_DURATION_ERROR);
       }
     } catch (e) {
-      alert(t('settings.importError') + ': ' + e.message);
+      showToast(`${t('settings.importError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
     }
   });
 }
@@ -2262,15 +2544,6 @@ function getOsSvg(os) {
   </svg>`;
 }
 
-function escapeHtml(str) {
-  if (!str) return '';
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
-}
 window.toggleProfileSelect = (id, checked) => {
   if (checked) {
     SELECTED_PROFILE_IDS.add(id);
@@ -2310,7 +2583,7 @@ window.bulkStartSelected = async () => {
     updateStats();
     updateBulkBar();
   } catch (e) {
-    alert(t('bulk.startError') + ': ' + e.message);
+    showToast(`${t('bulk.startError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
   }
 };
 
@@ -2327,7 +2600,7 @@ window.bulkStopSelected = async () => {
     updateStats();
     updateBulkBar();
   } catch (e) {
-    alert(t('bulk.stopError') + ': ' + e.message);
+    showToast(`${t('bulk.stopError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
   }
 };
 
@@ -2349,7 +2622,7 @@ window.bulkDeleteSelected = async () => {
     renderProfiles();
     updateStats();
   } catch (e) {
-    alert(t('toast.deleteError') + ': ' + e.message);
+    showToast(`${t('toast.deleteError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
   }
 };
 
@@ -2359,7 +2632,7 @@ window.bulkDeleteSelected = async () => {
 window.exportProfileCookies = async () => {
   const id = editProfileId.value;
   if (!id) {
-    alert(t('cookie.selectProfileFirst'));
+    showToast(t('cookie.selectProfileFirst'), 'warning');
     return;
   }
   const res = await window.hyperion.exportCookies(id);
@@ -2378,14 +2651,14 @@ window.exportProfileCookies = async () => {
 window.importProfileCookies = async () => {
   const id = editProfileId.value;
   if (!id) {
-    alert(t('cookie.saveProfileFirst'));
+    showToast(t('cookie.saveProfileFirst'), 'warning');
     return;
   }
   const ta = document.getElementById('cookies-textarea');
   const hint = document.getElementById('cookies-status-hint');
   const val = ta.value.trim();
   if (!val) {
-    alert(t('cookie.insertJsonList'));
+    showToast(t('cookie.insertJsonList'), 'warning');
     return;
   }
 
@@ -2393,7 +2666,7 @@ window.importProfileCookies = async () => {
   try {
     parsed = JSON.parse(val);
   } catch (e) {
-    alert(t('cookie.invalidJsonFormat') + ': ' + e.message);
+    showToast(`${t('cookie.invalidJsonFormat')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
     return;
   }
 
@@ -2401,7 +2674,7 @@ window.importProfileCookies = async () => {
   if (res.success) {
     hint.textContent = t('cookie.savedToDbSuccess', {count: res.count});
     hint.style.color = 'var(--accent-emerald)';
-    alert(t('cookie.cookiesImported', {count: res.count}));
+    showToast(t('cookie.cookiesImported', {count: res.count}), 'success');
   } else {
     hint.textContent = `${t('cookie.importError')}: ${res.error}`;
     hint.style.color = 'var(--accent-rose)';
@@ -2416,30 +2689,40 @@ window.triggerProxyRotate = async (profileId, proxyId, event) => {
   const p = PROFILES.find(x => x.id === profileId);
   const px = PROXIES.find(x => x.id === proxyId) || (p ? p.proxy : null);
   if (!px || !px.change_ip_url) {
-    alert(t('proxy.noChangeIpUrl'));
+    showToast(t('proxy.noChangeIpUrl'), 'warning');
     return;
   }
 
-  const btn = event?.currentTarget;
+  const btn = event?.target?.closest('[data-action="rotate-proxy"]') || event?.currentTarget;
   if (btn) btn.textContent = '🔄 ' + t('proxy.rotating');
 
   const res = await window.hyperion.rotateProxyIp(px.id || proxyId);
   if (res.success) {
-    alert(t('proxy.rotateSuccess', {response: res.response}));
+    showToast(t('proxy.rotateSuccess', {response: res.response}), 'success');
     // Refresh geo
-    inspectHostGeo(px.host);
+    inspectHostGeo(px);
   } else {
-    alert(t('proxy.rotateError') + ': ' + res.error);
+    showToast(`${t('proxy.rotateError')}: ${res.error}`, 'error', TOAST_DURATION_ERROR);
   }
   if (btn) btn.textContent = '🔄 ' + t('proxy.rotateIp');
 };
 
-async function inspectHostGeo(host) {
-  if (!host) return;
+async function inspectHostGeo(proxyOrHost) {
+  if (!proxyOrHost) return;
+  const proxyObj = (typeof proxyOrHost === 'string')
+    ? (PROXIES.find(x => x.host === proxyOrHost) || { host: proxyOrHost })
+    : proxyOrHost;
+  if (!proxyObj.host || !proxyObj.port) return;
   try {
-    const res = await window.hyperion.inspectIp({ host });
+    const res = await window.hyperion.inspectIp({
+      protocol: proxyObj.protocol || 'socks5',
+      host: proxyObj.host,
+      port: proxyObj.port,
+      user: proxyObj.user || '',
+      pass: proxyObj.pass || ''
+    });
     if (res.success && res.info && res.info.status === 'success') {
-      PROXY_GEO_CACHE.set(host, res.info);
+      PROXY_GEO_CACHE.set(proxyObj.host, res.info);
       renderProfiles();
     }
   } catch (e) {}
@@ -2473,9 +2756,9 @@ function renderFolders() {
   container.innerHTML = FOLDERS.map(f => {
     const isActive = f === CURRENT_FOLDER;
     return `
-      <button class="folder-pill ${isActive ? 'active' : ''}" onclick="toggleSelectFolder('${escapeHtml(f)}')" title="${t('folders.filterTooltip')}">
+      <button type="button" class="folder-pill ${isActive ? 'active' : ''}" data-action="select-folder" data-folder="${escapeHtml(f)}" title="${escapeHtml(t('folders.filterTooltip'))}">
         <span>📁 ${escapeHtml(f)}</span>
-        <span class="folder-remove-x" onclick="deleteFolder('${escapeHtml(f)}', event)" title="${t('folders.deleteTooltip')}">&times;</span>
+        <span class="folder-remove-x" data-action="delete-folder" data-folder="${escapeHtml(f)}" title="${escapeHtml(t('folders.deleteTooltip'))}">&times;</span>
       </button>
     `;
   }).join('');
@@ -2483,7 +2766,7 @@ function renderFolders() {
   // Populate folder select in profile modal and bulk modal
   const modalSel = document.getElementById('form-folder-select');
   const bulkSel = document.getElementById('bulk-select-folder');
-  const opts = `<option value="">${t('folders.noFolder')}</option>` + FOLDERS.map(f => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join('');
+  const opts = `<option value="">${escapeHtml(t('folders.noFolder'))}</option>` + FOLDERS.map(f => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join('');
   if (modalSel) modalSel.innerHTML = opts;
   if (bulkSel) bulkSel.innerHTML = opts;
 }
@@ -2560,10 +2843,10 @@ window.submitBulkCreate = async () => {
   });
 
   if (res.success) {
-    alert(t('bulk.profilesCreated', {count: res.count}));
+    showToast(t('bulk.profilesCreated', {count: res.count}), 'success');
     window.closeBulkCreateModal();
     await loadFolders();
-  await loadProfiles();
+    await loadProfiles();
   }
 };
 
@@ -2571,10 +2854,10 @@ window.exportProfilePackage = async (id) => {
   try {
     const res = await window.hyperion.exportProfilePackage(id);
     if (res.success) {
-      alert(t('profiles.packageExported', {path: res.filePath}));
+      showToast(t('profiles.packageExported', {path: res.filePath}), 'success');
     }
   } catch (e) {
-    alert(t('profiles.exportError') + ': ' + e.message);
+    showToast(`${t('profiles.exportError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
   }
 };
 
@@ -2582,12 +2865,12 @@ window.importProfilePackage = async () => {
   try {
     const res = await window.hyperion.importProfilePackage();
     if (res && res.success) {
-      alert(t('profiles.packageImported', {name: res.profile.name}));
+      showToast(t('profiles.packageImported', {name: res.profile.name}), 'success');
       await loadFolders();
-  await loadProfiles();
+      await loadProfiles();
     }
   } catch (e) {
-    alert(t('profiles.importError') + ': ' + e.message);
+    showToast(`${t('profiles.importError')}: ${e.message}`, 'error', TOAST_DURATION_ERROR);
   }
 };
 
@@ -2680,7 +2963,7 @@ window.promptAddTag = (profileId, event) => {
       if (tagRaw.length > TAG_MAX_LENGTH) {
         showToast(t('toast.tagTrimmed', {max: TAG_MAX_LENGTH, tag: tagClean}), 'warning');
       }
-      
+
       const currentTags = Array.isArray(p.tags) ? [...p.tags] : [];
       if (!currentTags.includes(tagClean)) {
         currentTags.push(tagClean);
@@ -2689,7 +2972,7 @@ window.promptAddTag = (profileId, event) => {
           p.tags = currentTags;
           renderProfiles();
         } catch (err) {
-          alert(t('toast.addTagError') + ': ' + err.message);
+          showToast(`${t('toast.addTagError')}: ${err.message}`, 'error', TOAST_DURATION_ERROR);
         }
       }
     }
@@ -2706,22 +2989,65 @@ window.removeTagFromProfile = async (profileId, tagToRemove, event) => {
     p.tags = newTags;
     renderProfiles();
   } catch (err) {
-    alert(t('toast.removeTagError') + ': ' + err.message);
+    showToast(`${t('toast.removeTagError')}: ${err.message}`, 'error', TOAST_DURATION_ERROR);
   }
 };
-
 
 
 // ==========================================
 // FEATURE 7: HYPERION IN-APP AUTO-UPDATE
 let CURRENT_UPDATE_INFO = null;
+let LAST_UPDATE_CHECK_RESULT = null;
 let IS_DOWNLOADING_UPDATE = false;
+
+window.renderUpdateStatus = (d) => {
+  if (!d) return;
+  const statusText = document.getElementById('settings-update-status-text');
+  const notifBox = document.getElementById('settings-update-notification');
+  const settingsDot = document.getElementById('settings-update-dot');
+  const appVerEl = document.getElementById('settings-app-version');
+  if (appVerEl && d.currentVersion) appVerEl.textContent = 'v' + d.currentVersion;
+
+  if (d.updateAvailable) {
+    CURRENT_UPDATE_INFO = d;
+    if (statusText) {
+      statusText.textContent = t('update.available', {version: d.latestVersion});
+      statusText.style.color = 'var(--accent-blue, #38bdf8)';
+    }
+    if (notifBox) {
+      notifBox.style.display = 'block';
+      const bannerTitle = document.getElementById('settings-update-banner-title');
+      const bannerNotes = document.getElementById('settings-update-banner-notes');
+      const downloadBtn = document.getElementById('btn-settings-start-download');
+      const restartBtn = document.getElementById('btn-settings-apply-restart');
+      const progressWrap = document.getElementById('settings-update-progress-wrap');
+
+      if (bannerTitle) bannerTitle.textContent = t('update.bannerTitle', {version: d.latestVersion});
+      if (bannerNotes) bannerNotes.textContent = d.releaseNotes || t('update.defaultReleaseNotes');
+      if (!IS_DOWNLOADING_UPDATE) {
+        if (downloadBtn) downloadBtn.style.display = 'inline-flex';
+        if (restartBtn) restartBtn.style.display = 'none';
+        if (progressWrap) progressWrap.style.display = 'none';
+      }
+    }
+    if (settingsDot) {
+      settingsDot.style.display = 'inline-block';
+      settingsDot.title = t('update.bannerTitle', {version: d.latestVersion});
+    }
+  } else {
+    CURRENT_UPDATE_INFO = null;
+    if (statusText) {
+      statusText.textContent = t('update.upToDateText', {version: d.currentVersion});
+      statusText.style.color = 'var(--text-muted)';
+    }
+    if (notifBox) notifBox.style.display = 'none';
+    if (settingsDot) settingsDot.style.display = 'none';
+  }
+};
 
 window.checkSettingsUpdates = async (isManual = false) => {
   const statusText = document.getElementById('settings-update-status-text');
-  const notifBox = document.getElementById('settings-update-notification');
   const checkBtn = document.getElementById('btn-settings-check-update');
-  const settingsDot = document.getElementById('settings-update-dot');
 
   if (checkBtn && isManual) {
     checkBtn.disabled = true;
@@ -2734,44 +3060,10 @@ window.checkSettingsUpdates = async (isManual = false) => {
     const res = await api.checkForUpdates();
     if (res && res.success && res.data) {
       const d = res.data;
-      const appVerEl = document.getElementById('settings-app-version');
-      if (appVerEl) appVerEl.textContent = 'v' + d.currentVersion;
-
-      if (d.updateAvailable) {
-        CURRENT_UPDATE_INFO = d;
-        if (statusText) {
-          statusText.textContent = t('update.available', {version: d.latestVersion});
-          statusText.style.color = 'var(--accent-blue, #38bdf8)';
-        }
-        if (notifBox) {
-          notifBox.style.display = 'block';
-          const bannerTitle = document.getElementById('settings-update-banner-title');
-          const bannerNotes = document.getElementById('settings-update-banner-notes');
-          const downloadBtn = document.getElementById('btn-settings-start-download');
-          const restartBtn = document.getElementById('btn-settings-apply-restart');
-          const progressWrap = document.getElementById('settings-update-progress-wrap');
-
-          if (bannerTitle) bannerTitle.textContent = t('update.bannerTitle', {version: d.latestVersion});
-          if (bannerNotes) bannerNotes.textContent = d.releaseNotes || t('update.defaultReleaseNotes');
-          if (downloadBtn) downloadBtn.style.display = 'inline-flex';
-          if (restartBtn) restartBtn.style.display = 'none';
-          if (progressWrap) progressWrap.style.display = 'none';
-        }
-        if (settingsDot) {
-          settingsDot.style.display = 'inline-block';
-          settingsDot.title = t('update.bannerTitle', {version: d.latestVersion});
-        }
-      } else {
-        if (statusText) {
-          statusText.textContent = t('update.upToDateText', {version: d.currentVersion});
-          statusText.style.color = 'var(--text-muted)';
-        }
-        if (notifBox) notifBox.style.display = 'none';
-        if (settingsDot) settingsDot.style.display = 'none';
-
-        if (isManual) {
-          showToast(t('update.upToDateToast', {version: d.currentVersion}), 'info');
-        }
+      LAST_UPDATE_CHECK_RESULT = d;
+      window.renderUpdateStatus(d);
+      if (!d.updateAvailable && isManual) {
+        showToast(t('update.upToDateToast', {version: d.currentVersion}), 'info');
       }
     }
   } catch (err) {
@@ -2809,8 +3101,9 @@ window.startInAppUpdate = async () => {
   if (progressWrap) progressWrap.style.display = 'block';
   if (labelText) labelText.textContent = t('update.downloadingVersion', {version: CURRENT_UPDATE_INFO.latestVersion});
 
+  let unsubUpdateProgress = null;
   if (window.hyperion && window.hyperion.onUpdateProgress) {
-    window.hyperion.onUpdateProgress((data) => {
+    unsubUpdateProgress = window.hyperion.onUpdateProgress((data) => {
       const pct = Math.min(100, Math.max(0, data.percent || 0));
       if (progressBar) progressBar.style.width = pct + '%';
       if (percentText) percentText.textContent = Math.floor(pct) + '%';
@@ -2867,6 +3160,11 @@ window.startInAppUpdate = async () => {
     if (downloadBtn) downloadBtn.style.display = 'inline-flex';
     if (progressWrap) progressWrap.style.display = 'none';
     showToast(`${t('update.downloadError')}: ${e.message}`, 'error', 5000);
+  } finally {
+    if (unsubUpdateProgress) {
+      unsubUpdateProgress();
+      unsubUpdateProgress = null;
+    }
   }
 };
 
@@ -2875,6 +3173,10 @@ window.applyInAppUpdate = async () => {
     showToast(t('update.applyingAndRestarting'), 'info', 3000);
     await window.hyperion.installUpdate();
   } catch (e) {
+    IS_DOWNLOADING_UPDATE = false;
+    const restartBtn = document.getElementById('btn-settings-apply-restart');
+    const span = restartBtn ? restartBtn.querySelector('span') : null;
+    if (span) span.textContent = t('settings.restartApply');
     showToast(`${t('update.installError')}: ${e.message}`, 'error');
   }
 };

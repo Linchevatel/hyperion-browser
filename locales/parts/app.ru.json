@@ -44,6 +44,7 @@
     "detected": "Обнаружен",
     "notFound": "Не найден",
     "notDefined": "Не определен",
+    "chromeMissing": "Ядро Chrome не найдено",
     "online": "В СЕТИ"
   },
   "modal": {
@@ -75,6 +76,10 @@
     "savingNotes": "Сохранение...",
     "savedNotes": "✓ Сохранено",
     "notesError": "Ошибка",
+    "hardwareGpu": "Аппаратный GPU",
+    "coresShort": "{count} ядер",
+    "canvasNoiseBadge": "Шум Canvas",
+    "defaultChromeUa": "Стандартный Chrome UA",
     "packageExported": "Профиль успешно упакован в архив: {path}",
     "exportError": "Ошибка экспорта",
     "packageImported": "Профиль \"{name}\" успешно импортирован со всеми cookies и отпечатком!",
@@ -107,6 +112,8 @@
     "gpuLabel": "Видеокарта",
     "coresAndRam": "{cores} ядер, {ram} GB",
     "resolutionLabel": "Разрешение",
+    "timezoneLabel": "Часовой пояс",
+    "tzAuto": "Авто (по IP)",
     "createProfileFromTpl": "Создать профиль из шаблона",
     "gpusCount": "{count} видеокарт",
     "cpuRange": "2 – 64 ядер",
@@ -128,7 +135,13 @@
     "checkIdOrInternet": "Проверьте ID или подключение к интернету",
     "installByUrlOrId": "Установить по ссылке/ID",
     "extensionConnected": "Расширение \"{name}\" успешно подключено!",
-    "connectError": "Ошибка подключения"
+    "connectError": "Ошибка подключения",
+    "cat": {
+      "Utility": "Утилиты",
+      "Crypto": "Крипто",
+      "Security": "Безопасность",
+      "Traffic": "Трафик"
+    }
   },
   "settings": {
     "browserCoreNotFound": "Ядро браузера не найдено. Проверьте установку или обновите программу.",
@@ -194,5 +207,49 @@
     "downloadError": "Ошибка загрузки обновления",
     "applyingAndRestarting": "Применение обновления и перезапуск...",
     "installError": "Ошибка установки обновления"
+  },
+  "fpDict": {
+    "res": {
+      "360x800": "360 x 800 (Samsung Galaxy A-серия)",
+      "384x854": "384 x 854 (Sony Xperia / Компактные Android)",
+      "1920x1080": "1920 x 1080 (FHD 16:9 - Популярный десктоп)",
+      "2560x1440": "2560 x 1440 (2K QHD 16:9 - Геймерский монитор)",
+      "3840x2160": "3840 x 2160 (4K UHD 16:9 - Высокое разрешение)",
+      "1366x768": "1366 x 768 (WXGA 16:9 - Бюджетные ноутбуки)",
+      "1536x864": "1536 x 864 (Современные Windows ноутбуки 125%)",
+      "1920x1200": "1920 x 1200 (WUXGA 16:10 - Бизнес ноутбуки)",
+      "1680x1050": "1680 x 1050 (MacBook Pro 15\" Масштабированное)",
+      "1440x900": "1440 x 900 (MacBook Air 13\" Стандартное)",
+      "3440x1440": "3440 x 1440 (UWQHD 21:9 - Ультраширокий)",
+      "2560x1080": "2560 x 1080 (WFHD 21:9 - Ультраширокий)"
+    },
+    "tz": {
+      "auto": "Автоматически (по IP адресу прокси)",
+      "Europe_Moscow": "Europe/Moscow (UTC+3, Москва)",
+      "Europe_London": "Europe/London (UTC+0, Лондон)",
+      "Europe_Berlin": "Europe/Berlin (UTC+1, Берлин / Франкфурт)",
+      "Europe_Paris": "Europe/Paris (UTC+1, Париж)",
+      "Europe_Amsterdam": "Europe/Amsterdam (UTC+1, Амстердам)",
+      "Europe_Warsaw": "Europe/Warsaw (UTC+1, Варшава)",
+      "Europe_Kyiv": "Europe/Kyiv (UTC+2, Киев)",
+      "Europe_Istanbul": "Europe/Istanbul (UTC+3, Стамбул)",
+      "America_New_York": "America/New_York (UTC-5, Нью-Йорк)",
+      "America_Chicago": "America/Chicago (UTC-6, Чикаго)",
+      "America_Denver": "America/Denver (UTC-7, Денвер)",
+      "America_Los_Angeles": "America/Los_Angeles (UTC-8, Лос-Анджелес / Силиконовая долина)",
+      "America_Toronto": "America/Toronto (UTC-5, Торонто)",
+      "America_Sao_Paulo": "America/Sao_Paulo (UTC-3, Сан-Паулу)",
+      "Asia_Dubai": "Asia/Dubai (UTC+4, Дубай / ОАЭ)",
+      "Asia_Singapore": "Asia/Singapore (UTC+8, Сингапур)",
+      "Asia_Hong_Kong": "Asia/Hong_Kong (UTC+8, Гонконг)",
+      "Asia_Tokyo": "Asia/Tokyo (UTC+9, Токио)",
+      "Asia_Seoul": "Asia/Seoul (UTC+9, Сеул)",
+      "Australia_Sydney": "Australia/Sydney (UTC+10, Сидней)"
+    },
+    "webrtc": {
+      "proxy_only": "Защищенный (Только через прокси, UDP-leak заблокирован)",
+      "disabled": "Отключен полностью (WebRTC Disabled)",
+      "real": "Реальный (Прямой IP)"
+    }
   }
 }

@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'">
   <title>Hyperion Anti-Detect Multibrowser</title>
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -568,7 +569,7 @@
                 <span class="quick-presets-hint" data-i18n="modal.quickPresetsHint">Быстрая конфигурация отпечатка в 1 клик</span>
               </div>
               <div class="quick-presets-grid">
-                <button type="button" class="preset-card" data-preset="gaming" onclick="applyQuickPreset('gaming')">
+                <button type="button" class="preset-card" data-preset="gaming">
                   <div class="preset-icon">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                       <rect x="2" y="3" width="20" height="14" rx="2"/>
@@ -581,7 +582,7 @@
                     <div class="preset-spec">RTX 4080 • 16C • 32GB • 2K</div>
                   </div>
                 </button>
-                <button type="button" class="preset-card" data-preset="office" onclick="applyQuickPreset('office')">
+                <button type="button" class="preset-card" data-preset="office">
                   <div class="preset-icon">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                       <rect x="3" y="4" width="18" height="12" rx="2"/>
@@ -593,7 +594,7 @@
                     <div class="preset-spec">Iris Xe • 8C • 16GB • FHD</div>
                   </div>
                 </button>
-                <button type="button" class="preset-card" data-preset="macbook" onclick="applyQuickPreset('macbook')">
+                <button type="button" class="preset-card" data-preset="macbook">
                   <div class="preset-icon">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
                       <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.37c.61-.75 1.04-1.8 1.01-2.87-.96.04-2.1.65-2.76 1.42-.58.67-1.08 1.74-1.02 2.81 1.06.08 2.15-.58 2.77-1.36z"/>
@@ -604,7 +605,7 @@
                     <div class="preset-spec">Apple M3 Max • 12C • 32GB</div>
                   </div>
                 </button>
-                <button type="button" class="preset-card" data-preset="mobile" onclick="applyQuickPreset('mobile')">
+                <button type="button" class="preset-card" data-preset="mobile">
                   <div class="preset-icon">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                       <rect x="5" y="2" width="14" height="20" rx="3"/>
@@ -1237,7 +1238,7 @@ https://www.reddit.com</textarea>
   </div>
 
   <!-- PROFILE QUICK INSPECTOR DRAWER -->
-  <div class="drawer-backdrop" id="inspector-backdrop" onclick="closeProfileInspector()"></div>
+  <div class="drawer-backdrop" id="inspector-backdrop"></div>
   <aside class="inspector-drawer" id="profile-inspector-drawer">
     <div class="drawer-header">
       <div class="drawer-title-group">
@@ -1253,23 +1254,23 @@ https://www.reddit.com</textarea>
           </div>
         </div>
       </div>
-      <button type="button" class="drawer-close-btn" onclick="closeProfileInspector()" title="Закрыть" data-i18n-title="common.close">&times;</button>
+      <button type="button" class="drawer-close-btn" id="inspector-btn-close" title="Закрыть" data-i18n-title="common.close">&times;</button>
     </div>
 
     <div class="drawer-body">
       <!-- QUICK ACTIONS -->
       <div class="drawer-section">
         <div class="drawer-section-title" data-i18n="inspector.actionsTitle">Действия с профилем</div>
-        <button type="button" class="btn btn-start btn-drawer-main" id="inspector-btn-start" onclick="inspectorToggleRun()">
+        <button type="button" class="btn btn-start btn-drawer-main" id="inspector-btn-start" data-inspector-action="toggle-run">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
           <span id="inspector-btn-start-label" data-i18n="inspector.startProfile">Запустить профиль</span>
         </button>
         <div class="drawer-actions-grid">
-          <button type="button" class="btn btn-secondary" onclick="inspectorEditProfile()" title="Настройки профиля и отпечатка" data-i18n-title="inspector.settingsTitle">
+          <button type="button" class="btn btn-secondary" data-inspector-action="edit" title="Настройки профиля и отпечатка" data-i18n-title="inspector.settingsTitle">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
             <span data-i18n="inspector.settings">Настройки</span>
           </button>
-          <button type="button" class="btn btn-secondary" onclick="inspectorOpenCookies()" title="Импорт, экспорт и просмотр cookies" data-i18n-title="inspector.cookiesTitle">
+          <button type="button" class="btn btn-secondary" data-inspector-action="cookies" title="Импорт, экспорт и просмотр cookies" data-i18n-title="inspector.cookiesTitle">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="12" cy="12" r="10"/>
               <circle cx="8" cy="9" r="1.5" fill="currentColor"/>
@@ -1279,7 +1280,7 @@ https://www.reddit.com</textarea>
             </svg>
             <span>Cookies</span>
           </button>
-          <button type="button" class="btn btn-secondary" onclick="inspectorOpenWarmupRobot()" title="Cookie Robot - автопрогрев сайтов" data-i18n-title="inspector.warmupTitle">
+          <button type="button" class="btn btn-secondary" data-inspector-action="warmup" title="Cookie Robot - автопрогрев сайтов" data-i18n-title="inspector.warmupTitle">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <rect x="3" y="11" width="18" height="10" rx="2"/>
               <circle cx="12" cy="5" r="2"/>
@@ -1289,11 +1290,11 @@ https://www.reddit.com</textarea>
             </svg>
             <span data-i18n="inspector.warmup">Прогрев (Robot)</span>
           </button>
-          <button type="button" class="btn btn-secondary" onclick="inspectorCloneProfile()" title="Клонировать профиль" data-i18n-title="inspector.cloneTitle">
+          <button type="button" class="btn btn-secondary" data-inspector-action="clone" title="Клонировать профиль" data-i18n-title="inspector.cloneTitle">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
             <span data-i18n="inspector.clone">Клонировать</span>
           </button>
-          <button type="button" class="btn btn-secondary" onclick="inspectorExportProfile()" title="Экспортировать архив (.hyperion)" data-i18n-title="inspector.exportTitle">
+          <button type="button" class="btn btn-secondary" data-inspector-action="export" title="Экспортировать архив (.hyperion)" data-i18n-title="inspector.exportTitle">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
               <polyline points="3.27 6.96 12 12.01 20.73 6.96"/>
@@ -1301,13 +1302,13 @@ https://www.reddit.com</textarea>
             </svg>
             <span data-i18n="inspector.export">Экспорт</span>
           </button>
-          <button type="button" class="btn btn-secondary" onclick="inspectorOpenFolder()" title="Открыть папку данных профиля" data-i18n-title="inspector.folderTitle">
+          <button type="button" class="btn btn-secondary" data-inspector-action="folder" title="Открыть папку данных профиля" data-i18n-title="inspector.folderTitle">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             <span data-i18n="inspector.folder">Папка данных</span>
           </button>
         </div>
         <div style="margin-top: 10px;">
-          <button type="button" class="btn btn-danger-outline" onclick="inspectorDeleteProfile()" title="Удалить профиль" data-i18n-title="inspector.deleteTitle">
+          <button type="button" class="btn btn-danger-outline" data-inspector-action="delete" title="Удалить профиль" data-i18n-title="inspector.deleteTitle">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
             <span data-i18n="inspector.delete">Удалить профиль</span>
           </button>
@@ -1351,7 +1352,7 @@ https://www.reddit.com</textarea>
         <div class="drawer-spec-card">
           <div class="drawer-proxy-header">
             <div id="inspector-proxy-status">—</div>
-            <button type="button" class="btn btn-secondary btn-mini" id="inspector-btn-ping" onclick="inspectorPingProxy()">
+            <button type="button" class="btn btn-secondary btn-mini" id="inspector-btn-ping" data-inspector-action="ping-proxy">
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
               <span>Ping</span>
             </button>

@@ -341,6 +341,87 @@ async function testRendererI18nVm() {
   }
 }
 
+function flattenKeys(obj, prefix = '') {
+  const out = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    const key = prefix ? `${prefix}.${k}` : k;
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      Object.assign(out, flattenKeys(v, key));
+    } else {
+      out[key] = v;
+    }
+  }
+  return out;
+}
+
+async function testLocaleFilesAndDictionaries() {
+  const en = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../locales/en.json'), 'utf8'));
+  const ru = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../locales/ru.json'), 'utf8'));
+  const enFlat = flattenKeys(en);
+  const ruFlat = flattenKeys(ru);
+
+  const enKeys = Object.keys(enFlat).sort();
+  const ruKeys = Object.keys(ruFlat).sort();
+  assert.deepStrictEqual(enKeys, ruKeys, 'locales/en.json and locales/ru.json must have identical key sets');
+
+  for (const k of enKeys) {
+    assert.ok(
+      !/[а-яА-ЯёЁ]/.test(String(enFlat[k])),
+      `locales/en.json key "${k}" must not contain Cyrillic characters: "${enFlat[k]}"`
+    );
+  }
+
+  // Verify every data-i18n* key in index.html exists in both en and ru
+  const html = fs.readFileSync(path.resolve(__dirname, '../index.html'), 'utf8');
+  const htmlKeyRegex = /data-i18n(?:-[a-z]+)?="([^"]+)"/g;
+  let match;
+  while ((match = htmlKeyRegex.exec(html)) !== null) {
+    const key = match[1];
+    assert.ok(Object.prototype.hasOwnProperty.call(enFlat, key), `Missing EN key for index.html attribute: ${key}`);
+    assert.ok(Object.prototype.hasOwnProperty.call(ruFlat, key), `Missing RU key for index.html attribute: ${key}`);
+  }
+
+  // Verify static t('...') calls in app.js and i18nMain.t('...') in main.js
+  const appCode = fs.readFileSync(path.resolve(__dirname, '../app.js'), 'utf8');
+  const appKeyRegex = /\bt\(\s*['"]([a-zA-Z0-9_.]+)['"]\s*[,)]/g;
+  while ((match = appKeyRegex.exec(appCode)) !== null) {
+    const key = match[1];
+    assert.ok(Object.prototype.hasOwnProperty.call(enFlat, key), `Missing EN key for app.js t('${key}')`);
+    assert.ok(Object.prototype.hasOwnProperty.call(ruFlat, key), `Missing RU key for app.js t('${key}')`);
+  }
+
+  for (const cat of ['Utility', 'Crypto', 'Security', 'Traffic']) {
+    const key = `ext.cat.${cat}`;
+    assert.ok(Object.prototype.hasOwnProperty.call(enFlat, key), `Missing EN key: ${key}`);
+    assert.ok(Object.prototype.hasOwnProperty.call(ruFlat, key), `Missing RU key: ${key}`);
+  }
+
+  const mainCode = fs.readFileSync(path.resolve(__dirname, '../main.js'), 'utf8');
+  const mainKeyRegex = /\bi18nMain\.t\(\s*['"]([a-zA-Z0-9_.]+)['"]\s*[,)]/g;
+  while ((match = mainKeyRegex.exec(mainCode)) !== null) {
+    const key = match[1];
+    assert.ok(Object.prototype.hasOwnProperty.call(enFlat, key), `Missing EN key for main.js i18nMain.t('${key}')`);
+    assert.ok(Object.prototype.hasOwnProperty.call(ruFlat, key), `Missing RU key for main.js i18nMain.t('${key}')`);
+  }
+
+  // Verify fingerprint.js dropdown dictionaries have English labels and valid labelKeys
+  const fp = require('../fingerprint.js');
+  for (const listName of ['RESOLUTIONS', 'TIMEZONES', 'WEBRTC_MODES']) {
+    const list = fp[listName];
+    assert.ok(Array.isArray(list) && list.length > 0, `fingerprint.${listName} must be non-empty`);
+    for (const item of list) {
+      assert.ok(
+        !/[а-яА-ЯёЁ]/.test(String(item.label || '')),
+        `fingerprint.${listName} label must be English, got "${item.label}"`
+      );
+      if (item.labelKey) {
+        assert.ok(Object.prototype.hasOwnProperty.call(enFlat, item.labelKey), `Missing EN key for ${listName}.labelKey "${item.labelKey}"`);
+        assert.ok(Object.prototype.hasOwnProperty.call(ruFlat, item.labelKey), `Missing RU key for ${listName}.labelKey "${item.labelKey}"`);
+      }
+    }
+  }
+}
+
 async function run() {
   console.log('Running i18n test suite...');
   await testMainSavedOverridesLocale();
@@ -350,6 +431,7 @@ async function run() {
   await testMainSetLanguageAndPersistence();
   await testMainTranslationHelper();
   await testRendererI18nVm();
+  await testLocaleFilesAndDictionaries();
   console.log('All i18n tests passed successfully.');
 }
 

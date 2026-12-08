@@ -1,10 +1,10 @@
 diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
-index 5d96c60405807..3e8bcdd8cccff 100644
+index 8332938..1811a38 100644
 --- a/components/embedder_support/user_agent_utils.cc
 +++ b/components/embedder_support/user_agent_utils.cc
-@@ -599,6 +599,13 @@ bool GetMobileBitForUAMetadata() {
+@@ -570,6 +570,13 @@ bool GetMobileBitForUAMetadata() {
  }
-
+ 
  std::string GetPlatformVersion() {
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
 +  if (cmd && cmd->HasSwitch("fingerprint-platform")) {
@@ -16,9 +16,9 @@ index 5d96c60405807..3e8bcdd8cccff 100644
  #if BUILDFLAG(IS_ANDROID)
    // For Android XR or desktop form factors, report a non-empty platform
    // version when kAndroidDesktopUAPlatform is enabled to follow the spec:
-@@ -630,6 +637,15 @@ std::string GetPlatformVersion() {
+@@ -601,6 +608,15 @@ std::string GetPlatformVersion() {
  }
-
+ 
  std::string GetPlatformForUAMetadata() {
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
 +  if (cmd && cmd->HasSwitch("fingerprint-platform")) {
@@ -33,10 +33,10 @@ index 5d96c60405807..3e8bcdd8cccff 100644
    if (base::android::device_info::is_desktop() ||
        base::android::device_info::is_xr()) {
 diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
-index 0d96dedc4dfeb..8d44191da3c41 100644
+index 232d1c2..dc2bf3e 100644
 --- a/content/browser/renderer_host/render_process_host_impl.cc
 +++ b/content/browser/renderer_host/render_process_host_impl.cc
-@@ -4041,6 +4041,18 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+@@ -4089,6 +4089,18 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
  #endif
    };
    renderer_cmd->CopySwitchesFrom(browser_cmd, kSwitchNames);
@@ -52,110 +52,24 @@ index 0d96dedc4dfeb..8d44191da3c41 100644
 +      "fingerprint-screen-height",
 +  };
 +  renderer_cmd->CopySwitchesFrom(browser_cmd, kHyperionSwitches);
-
+ 
    // Propagate WebNN switches needed by backends that run in the renderer.
    renderer_cmd->CopySwitchesFrom(
-diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
-index cccfafe8f93a0..d2bca578e4ed5 100644
---- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
-+++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
-@@ -3,6 +3,7 @@
- // found in the LICENSE file.
-
- #include "third_party/blink/renderer/core/execution_context/navigator_base.h"
-+#include "base/command_line.h"
-
- #include "base/feature_list.h"
- #include "build/build_config.h"
-@@ -52,6 +53,11 @@ String NavigatorBase::userAgent() const {
- }
-
- String NavigatorBase::platform() const {
-+  // [Hyperion Antidetect Patch]
-+  auto* cmd = base::CommandLine::ForCurrentProcess();
-+  if (cmd && cmd->HasSwitch("fingerprint-platform")) {
-+    return String::FromUtf8(cmd->GetSwitchValueASCII("fingerprint-platform"));
-+  }
- #if BUILDFLAG(IS_ANDROID)
-   // We need to check the ReduceUserAgentMinorVersion feature flag for
-   // Android WebView, which does not currently ship a reduced User-Agent.
-diff --git a/third_party/blink/renderer/core/frame/navigator.cc b/third_party/blink/renderer/core/frame/navigator.cc
-index 583f05f8dd5fb..c03e5bf940df7 100644
---- a/third_party/blink/renderer/core/frame/navigator.cc
-+++ b/third_party/blink/renderer/core/frame/navigator.cc
-@@ -1,3 +1,4 @@
-+#include "base/command_line.h"
- /*
-  *  Copyright (C) 2000 Harri Porten (porten@kde.org)
-  *  Copyright (c) 2000 Daniel Molkentin (molkentin@kde.org)
-@@ -56,6 +57,10 @@ String Navigator::vendorSub() const {
- }
-
- String Navigator::platform() const {
-+  auto* cmd = base::CommandLine::ForCurrentProcess();
-+  if (cmd && cmd->HasSwitch("fingerprint-platform")) {
-+    return String::FromUtf8(cmd->GetSwitchValueASCII("fingerprint-platform"));
-+  }
-   // TODO(955620): Consider changing devtools overrides to only allow overriding
-   // the platform with a frozen platform to distinguish between
-   // mobile and desktop when ReduceUserAgent is enabled.
-@@ -98,12 +103,8 @@ bool Navigator::cookieEnabled() const {
- }
-
- bool Navigator::webdriver() const {
--  if (RuntimeEnabledFeatures::AutomationControlledEnabled())
--    return true;
--
--  bool automation_enabled = false;
--  probe::ApplyAutomationOverride(GetExecutionContext(), automation_enabled);
--  return automation_enabled;
-+  // [Hyperion Antidetect Patch] Never expose automation to websites
-+  return false;
- }
-
- String Navigator::GetAcceptLanguages() {
-diff --git a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
-index f5c0db2d1b58d..127439c768fd0 100644
---- a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
-+++ b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
-@@ -3,12 +3,22 @@
- // found in the LICENSE file.
-
- #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
-+#include "base/strings/string_number_conversions.h"
-+#include "base/command_line.h"
-
- #include "base/system/sys_info.h"
-
- namespace blink {
-
- unsigned NavigatorConcurrentHardware::hardwareConcurrency() const {
-+  // [Hyperion Antidetect Patch]
-+  auto* cmd = base::CommandLine::ForCurrentProcess();
-+  if (cmd && cmd->HasSwitch("fingerprint-concurrency")) {
-+    int val = 0;
-+    if (base::StringToInt(cmd->GetSwitchValueASCII("fingerprint-concurrency"), &val) && val > 0) {
-+      return static_cast<unsigned>(val);
-+    }
-+  }
-   return static_cast<unsigned>(base::SysInfo::NumberOfProcessors());
- }
-
 diff --git a/third_party/blink/common/device_memory/approximated_device_memory.cc b/third_party/blink/common/device_memory/approximated_device_memory.cc
-index 1111111111111..2222222222222 100644
+index 7fd53eb..0776a4b 100644
 --- a/third_party/blink/common/device_memory/approximated_device_memory.cc
 +++ b/third_party/blink/common/device_memory/approximated_device_memory.cc
 @@ -5,6 +5,8 @@
  #include "third_party/blink/public/common/device_memory/approximated_device_memory.h"
-
+ 
  #include "base/byte_size.h"
 +#include "base/command_line.h"
 +#include "base/strings/string_number_conversions.h"
  #include "base/check_op.h"
  #include "base/feature_list.h"
  #include "base/system/sys_info.h"
-@@ -26,5 +28,15 @@
-
+@@ -27,6 +29,16 @@ void ApproximatedDeviceMemory::Initialize() {
+ 
  // static
  float ApproximatedDeviceMemory::GetApproximatedDeviceMemory() {
 +  // [Hyperion Antidetect Patch]
@@ -170,22 +84,111 @@ index 1111111111111..2222222222222 100644
 +  }
    return approximated_device_memory_gb_;
  }
-
+ 
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+index 83f427c..ede9253 100644
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/execution_context/navigator_base.h"
++#include "base/command_line.h"
+ 
+ #include "base/feature_list.h"
+ #include "build/build_config.h"
+@@ -67,6 +68,11 @@ String NavigatorBase::userAgent() const {
+ }
+ 
+ String NavigatorBase::platform() const {
++  // [Hyperion Antidetect Patch]
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("fingerprint-platform")) {
++    return String::FromUtf8(cmd->GetSwitchValueASCII("fingerprint-platform"));
++  }
+ #if BUILDFLAG(IS_ANDROID)
+   // We need to check the ReduceUserAgentMinorVersion feature flag for
+   // Android WebView, which does not currently ship a reduced User-Agent.
+diff --git a/third_party/blink/renderer/core/frame/navigator.cc b/third_party/blink/renderer/core/frame/navigator.cc
+index 72964f4..44fed8f 100644
+--- a/third_party/blink/renderer/core/frame/navigator.cc
++++ b/third_party/blink/renderer/core/frame/navigator.cc
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/frame/navigator.h"
++#include "base/command_line.h"
+ 
+ #include "third_party/blink/renderer/bindings/core/v8/script_controller.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+@@ -40,6 +41,10 @@ namespace blink {
+ Navigator::Navigator(ExecutionContext* context) : NavigatorBase(context) {}
+ 
+ String Navigator::platform() const {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("fingerprint-platform")) {
++    return String::FromUtf8(cmd->GetSwitchValueASCII("fingerprint-platform"));
++  }
+   if (!DomWindow())
+     return NavigatorBase::platform();
+   const String& platform_override =
+@@ -79,12 +84,8 @@ bool Navigator::cookieEnabled() const {
+ }
+ 
+ bool Navigator::webdriver() const {
+-  if (RuntimeEnabledFeatures::AutomationControlledEnabled())
+-    return true;
+-
+-  bool automation_enabled = false;
+-  probe::ApplyAutomationOverride(GetExecutionContext(), automation_enabled);
+-  return automation_enabled;
++  // [Hyperion Antidetect Patch] Never expose automation to websites
++  return false;
+ }
+ 
+ String Navigator::GetAcceptLanguages() {
+diff --git a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+index f5c0db2..127439c 100644
+--- a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
++++ b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+@@ -3,12 +3,22 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/command_line.h"
+ 
+ #include "base/system/sys_info.h"
+ 
+ namespace blink {
+ 
+ unsigned NavigatorConcurrentHardware::hardwareConcurrency() const {
++  // [Hyperion Antidetect Patch]
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("fingerprint-concurrency")) {
++    int val = 0;
++    if (base::StringToInt(cmd->GetSwitchValueASCII("fingerprint-concurrency"), &val) && val > 0) {
++      return static_cast<unsigned>(val);
++    }
++  }
+   return static_cast<unsigned>(base::SysInfo::NumberOfProcessors());
+ }
+ 
 diff --git a/third_party/blink/renderer/core/frame/navigator_id.cc b/third_party/blink/renderer/core/frame/navigator_id.cc
-index 22243ebf5e26f..fc7e7698b391e 100644
+index 26681d0..2c33456 100644
 --- a/third_party/blink/renderer/core/frame/navigator_id.cc
 +++ b/third_party/blink/renderer/core/frame/navigator_id.cc
 @@ -30,6 +30,7 @@
   */
-
+ 
  #include "third_party/blink/renderer/core/frame/navigator_id.h"
 +#include "base/command_line.h"
-
+ 
  #include "base/feature_list.h"
  #include "build/build_config.h"
 @@ -59,6 +60,11 @@ String NavigatorID::appVersion() {
  }
-
+ 
  String NavigatorID::platform() const {
 +  // [Hyperion Antidetect Patch]
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
@@ -196,7 +199,7 @@ index 22243ebf5e26f..fc7e7698b391e 100644
    // Match Safari and Mozilla on Mac x86.
    return "MacIntel";
 diff --git a/third_party/blink/renderer/core/frame/navigator_ua_data.cc b/third_party/blink/renderer/core/frame/navigator_ua_data.cc
-index 73ad371b3237a..798416d1766fd 100644
+index d75832c..db36a59 100644
 --- a/third_party/blink/renderer/core/frame/navigator_ua_data.cc
 +++ b/third_party/blink/renderer/core/frame/navigator_ua_data.cc
 @@ -1,3 +1,4 @@
@@ -204,9 +207,9 @@ index 73ad371b3237a..798416d1766fd 100644
  // Copyright 2020 The Chromium Authors
  // Use of this source code is governed by a BSD-style license that can be
  // found in the LICENSE file.
-@@ -90,6 +91,11 @@ void NavigatorUAData::SetFormFactors(Vector<String> form_factors) {
+@@ -87,6 +88,11 @@ void NavigatorUAData::SetFormFactors(Vector<String> form_factors) {
  }
-
+ 
  bool NavigatorUAData::mobile() const {
 +  // [Hyperion Antidetect Patch]
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
@@ -216,9 +219,9 @@ index 73ad371b3237a..798416d1766fd 100644
    if (GetExecutionContext()) {
      return is_mobile_;
    }
-@@ -106,6 +112,18 @@ const HeapVector<Member<NavigatorUABrandVersion>>& NavigatorUAData::brands()
+@@ -105,6 +111,18 @@ const HeapVector<Member<NavigatorUABrandVersion>>& NavigatorUAData::brands()
  }
-
+ 
  const String& NavigatorUAData::platform() const {
 +  // [Hyperion Antidetect Patch]
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
@@ -235,15 +238,15 @@ index 73ad371b3237a..798416d1766fd 100644
    if (GetExecutionContext()) {
      return platform_;
    }
-@@ -144,23 +162,30 @@ ScriptPromise<UADataValues> NavigatorUAData::getHighEntropyValues(
+@@ -143,23 +161,30 @@ ScriptPromise<UADataValues> NavigatorUAData::getHighEntropyValues(
    // convenience.
-
+ 
    values->setBrands(brand_set_);
 -  values->setMobile(is_mobile_);
 -  values->setPlatform(platform_);
 +  values->setMobile(mobile());
 +  values->setPlatform(platform());
-
+ 
    // If the "ch-ua-high-entropy-values" permission policy is enabled for a
    // document, add high-entropy client hints to values (if requested)
    if (AllowedToCollectHighEntropyValues(execution_context)) {
@@ -272,21 +275,21 @@ index 73ad371b3237a..798416d1766fd 100644
          values->setFullVersionList(full_version_list_);
        } else if (hint == "wow64") {
 diff --git a/third_party/blink/renderer/core/frame/screen.cc b/third_party/blink/renderer/core/frame/screen.cc
-index ed5028943e3d7..f87d63882df8c 100644
+index ed50289..588edc4 100644
 --- a/third_party/blink/renderer/core/frame/screen.cc
 +++ b/third_party/blink/renderer/core/frame/screen.cc
 @@ -27,6 +27,8 @@
   */
-
+ 
  #include "third_party/blink/renderer/core/frame/screen.h"
 +#include "base/command_line.h"
 +#include "base/strings/string_number_conversions.h"
-
+ 
  #include "base/numerics/safe_conversions.h"
  #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
 @@ -88,12 +90,22 @@ bool Screen::AreWebExposedScreenPropertiesEqual(
  }
-
+ 
  int Screen::height() const {
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
 +  if (cmd && cmd->HasSwitch("fingerprint-screen-height")) {
@@ -297,7 +300,7 @@ index ed5028943e3d7..f87d63882df8c 100644
      return 0;
    return GetRect(/*available=*/false).height();
  }
-
+ 
  int Screen::width() const {
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
 +  if (cmd && cmd->HasSwitch("fingerprint-screen-width")) {
@@ -309,7 +312,7 @@ index ed5028943e3d7..f87d63882df8c 100644
    return GetRect(/*available=*/false).width();
 @@ -131,12 +143,22 @@ int Screen::availTop() const {
  }
-
+ 
  int Screen::availHeight() const {
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
 +  if (cmd && cmd->HasSwitch("fingerprint-screen-height")) {
@@ -320,7 +323,7 @@ index ed5028943e3d7..f87d63882df8c 100644
      return 0;
    return GetRect(/*available=*/true).height();
  }
-
+ 
  int Screen::availWidth() const {
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
 +  if (cmd && cmd->HasSwitch("fingerprint-screen-width")) {
@@ -331,20 +334,23 @@ index ed5028943e3d7..f87d63882df8c 100644
      return 0;
    return GetRect(/*available=*/true).width();
 diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
-index 3d7a843995b4d..cfd9ee07b0190 100644
+index eaa71b9..f60d2b2 100644
 --- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
 +++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
-@@ -3,6 +3,9 @@
+@@ -3,9 +3,12 @@
  // found in the LICENSE file.
-
+ 
  #include "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h"
 +#include "base/command_line.h"
 +#include "base/strings/string_number_conversions.h"
+ 
+ #include <inttypes.h>
+ 
 +#include <algorithm>
-
  #include <cmath>
  #include <cstdint>
-@@ -515,6 +518,33 @@ ImageData* BaseRenderingContext2D::getImageDataInternal(
+ #include <cstdlib>
+@@ -934,6 +937,33 @@ ImageData* BaseRenderingContext2D::getImageDataInternal(
        SkIRect bounds =
            snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
        DCHECK(!bounds.intersect(SkIRect::MakeXYWH(sx, sy, sw, sh)));
@@ -377,25 +383,26 @@ index 3d7a843995b4d..cfd9ee07b0190 100644
 +      }
      }
    }
-
+ 
 diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
-index 4604be68adba4..98a23f531142c 100644
+index 3200c45..26cc416 100644
 --- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
 +++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
-@@ -24,6 +24,9 @@
+@@ -24,7 +24,10 @@
   */
-
+ 
  #include "third_party/blink/renderer/modules/webaudio/offline_audio_context.h"
 +#include "base/command_line.h"
 +#include "base/strings/string_number_conversions.h"
+ 
 +#include <cmath>
-
+ #include <optional>
+ 
  #include "base/metrics/histogram_functions.h"
- #include "base/metrics/histogram_macros.h"
-@@ -437,6 +440,29 @@ void OfflineAudioContext::FireCompletionEvent() {
+@@ -651,6 +654,29 @@ void OfflineAudioContext::FireCompletionEvent(AudioBuffer* rendered_buffer) {
        return;
      }
-
+ 
 +    // [Hyperion Antidetect Patch] Deterministic micro-noise
 +    auto* cmd = base::CommandLine::ForCurrentProcess();
 +    if (cmd && cmd->HasSwitch("fingerprint-audio-seed")) {
@@ -419,22 +426,22 @@ index 4604be68adba4..98a23f531142c 100644
 +      }
 +    }
 +
-     // Call the offline rendering completion event listener and resolve the
-     // promise too.
+     // Call the offline rendering completion event listener.
      DispatchEvent(*OfflineAudioCompletionEvent::Create(rendered_buffer));
+   }
 diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
-index 26c0a088cc1ab..6a717c53f4f33 100644
+index 1a00418..9f6b83b 100644
 --- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
 +++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
 @@ -24,6 +24,7 @@
   */
-
+ 
  #include "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h"
 +#include "base/command_line.h"
-
+ 
  #include <inttypes.h>
-
-@@ -4200,6 +4201,11 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
+ 
+@@ -4295,6 +4296,11 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
        return ScriptValue::CreateNull(script_state->GetIsolate());
      case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:
        if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
@@ -446,7 +453,7 @@ index 26c0a088cc1ab..6a717c53f4f33 100644
          return WebGLAny(script_state,
                          String(ContextGL()->GetString(GL_RENDERER)));
        }
-@@ -4209,6 +4215,11 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
+@@ -4304,6 +4310,11 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
        return ScriptValue::CreateNull(script_state->GetIsolate());
      case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:
        if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
@@ -459,34 +466,36 @@ index 26c0a088cc1ab..6a717c53f4f33 100644
                          String(ContextGL()->GetString(GL_VENDOR)));
        }
 diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
-index c76f6553e1cec..c28906c2964c5 100644
+index 5d2ea47..05f92c5 100644
 --- a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
 +++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
-@@ -31,6 +31,10 @@
+@@ -31,6 +31,11 @@
   */
-
+ 
  #include "third_party/blink/renderer/platform/graphics/image_data_buffer.h"
 +#include "base/command_line.h"
 +#include "base/strings/string_number_conversions.h"
++
 +#include <algorithm>
 +#include <cmath>
-
+ 
  #include "base/compiler_specific.h"
- #include "base/memory/ptr_util.h"
-@@ -63,8 +67,11 @@ ImageDataBuffer::ImageDataBuffer(scoped_refptr<StaticBitmapImage> image) {
-   }
- #endif
-
+ #include "base/logging.h"
+@@ -70,8 +75,12 @@ ImageDataBuffer::ImageDataBuffer(scoped_refptr<StaticBitmapImage> image) {
+       ImageEncoderUtils::GetColorInfoForEncoder(paint_image_info.colorInfo(),
+                                                 image->GetHdrMetadata());
+ 
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
 +  bool has_canvas_seed = cmd && cmd->HasSwitch("fingerprint-canvas-seed");
 +
-   if (paint_image.IsTextureBacked() || paint_image.IsLazyGenerated() ||
--      paint_image_info.alphaType() != kUnpremul_SkAlphaType) {
-+      paint_image_info.alphaType() != kUnpremul_SkAlphaType || has_canvas_seed) {
+   if (target_color_info != paint_image_info.colorInfo() ||
+-      paint_image.IsTextureBacked() || paint_image.IsLazyGenerated()) {
++      paint_image.IsTextureBacked() || paint_image.IsLazyGenerated() ||
++      has_canvas_seed) {
      // Unpremul is handled upfront, using readPixels, which will correctly clamp
      // premul color values that would otherwise cause overflows in the skia
      // encoder unpremul logic.
-@@ -88,6 +95,32 @@ ImageDataBuffer::ImageDataBuffer(scoped_refptr<StaticBitmapImage> image) {
+@@ -92,6 +101,32 @@ ImageDataBuffer::ImageDataBuffer(scoped_refptr<StaticBitmapImage> image) {
        pixmap_.reset();
        return;
      }
@@ -517,5 +526,5 @@ index c76f6553e1cec..c28906c2964c5 100644
 +    }
 +
      MSAN_CHECK_MEM_IS_INITIALIZED(pixmap_.addr(), pixmap_.computeByteSize());
-     retained_image_ = SkImages::RasterFromData(info, std::move(data), rowBytes);
-   } else {
+     retained_image_ =
+         SkImages::RasterFromData(info, std::move(data), row_bytes);

@@ -49,6 +49,7 @@
     "detected": "Detected",
     "notFound": "Not found",
     "notDefined": "Not specified",
+    "chromeMissing": "Chrome binary missing",
     "online": "ONLINE"
   },
   "modal": {
@@ -126,6 +127,10 @@
     "savingNotes": "Saving...",
     "savedNotes": "✓ Saved",
     "notesError": "Error",
+    "hardwareGpu": "Hardware GPU",
+    "coresShort": "{count} Cores",
+    "canvasNoiseBadge": "Canvas Noise",
+    "defaultChromeUa": "Default Chrome UA",
     "packageExported": "Profile successfully packed into archive: {path}",
     "exportError": "Export error",
     "packageImported": "Profile \"{name}\" successfully imported with all cookies and fingerprint!",
@@ -163,6 +168,8 @@
     "gpuLabel": "GPU",
     "coresAndRam": "{cores} cores, {ram} GB",
     "resolutionLabel": "Resolution",
+    "timezoneLabel": "Timezone",
+    "tzAuto": "Auto (by IP)",
     "createProfileFromTpl": "Create profile from template",
     "gpusCount": "{count} GPUs",
     "cpuRange": "2 – 64 cores",
@@ -185,8 +192,22 @@
     "installByUrlOrId": "Install by URL/ID",
     "extensionConnected": "Extension \"{name}\" successfully connected!",
     "connectError": "Connection error",
+    "cat": {
+      "Utility": "Utility",
+      "Crypto": "Crypto",
+      "Security": "Security",
+      "Traffic": "Traffic"
+    },
     "customExtension": "Custom extension",
     "unpackedExtension": "Unpacked local extension",
+    "err": {
+      "notFound": "Extension not found in Chrome Web Store (removed or invalid ID)",
+      "httpError": "HTTP error {status}: {reason}",
+      "networkError": "Network error while downloading: {detail}",
+      "mv2Deprecated": "Google has discontinued distribution of this extension (legacy Manifest V2)",
+      "invalidCrx": "Failed to unpack extension (invalid CRX format or corrupted archive)",
+      "extractError": "Archive extraction error: {detail}"
+    },
     "desc": {
       "cookieEditor": "View, export and import session cookies (Netscape/JSON)",
       "clearCache": "1-click clear cache, history and session storage",
@@ -252,13 +273,13 @@
   },
   "cookie": {
     "selectProfileFirst": "Select or save a profile first",
-    "cookiesExported": "Exported cookies: {count} pcs",
+    "cookiesExported": "Exported cookies: {count}",
     "exportError": "Export error",
     "saveProfileFirst": "Save the profile first",
     "insertJsonList": "Paste JSON cookies list",
     "invalidJsonFormat": "Invalid JSON format",
     "savedToDbSuccess": "Successfully written to database: {count} cookies!",
-    "cookiesImported": "Imported cookies: {count} pcs",
+    "cookiesImported": "Imported cookies: {count}",
     "importError": "Import error",
     "startWarmup": "Start warm-up",
     "specifyAtLeastOneUrl": "Specify at least one URL for warm-up",
@@ -302,7 +323,57 @@
     "installError": "Update installation error",
     "noDownloadUrl": "Missing update download URL",
     "downloadErrorHttp": "Download error: HTTP {status}",
-    "fileNotFound": "Update file not found or has not been downloaded."
+    "fileNotFound": "Update file not found or has not been downloaded.",
+    "untrustedUrl": "Untrusted update download URL",
+    "urlMismatch": "Download URL does not match the last checked release",
+    "untrustedRedirect": "Untrusted redirect URL for update download",
+    "tooManyRedirects": "Too many redirects while downloading update",
+    "downloadTimeout": "Update download timed out",
+    "appImageOnly": "In-place auto-update is only supported for AppImage builds. Downloaded file: {filePath}"
+  },
+  "fpDict": {
+    "res": {
+      "360x800": "360 x 800 (Samsung Galaxy A-Series)",
+      "384x854": "384 x 854 (Sony Xperia / Compact Android)",
+      "1920x1080": "1920 x 1080 (FHD 16:9 - Popular Desktop)",
+      "2560x1440": "2560 x 1440 (2K QHD 16:9 - Gaming Monitor)",
+      "3840x2160": "3840 x 2160 (4K UHD 16:9 - High Resolution)",
+      "1366x768": "1366 x 768 (WXGA 16:9 - Budget Laptops)",
+      "1536x864": "1536 x 864 (Modern Windows Laptops 125%)",
+      "1920x1200": "1920 x 1200 (WUXGA 16:10 - Business Laptops)",
+      "1680x1050": "1680 x 1050 (MacBook Pro 15\" Scaled)",
+      "1440x900": "1440 x 900 (MacBook Air 13\" Standard)",
+      "3440x1440": "3440 x 1440 (UWQHD 21:9 - Ultrawide)",
+      "2560x1080": "2560 x 1080 (WFHD 21:9 - Ultrawide)"
+    },
+    "tz": {
+      "auto": "Automatic (by proxy IP address)",
+      "Europe_Moscow": "Europe/Moscow (UTC+3, Moscow)",
+      "Europe_London": "Europe/London (UTC+0, London)",
+      "Europe_Berlin": "Europe/Berlin (UTC+1, Berlin / Frankfurt)",
+      "Europe_Paris": "Europe/Paris (UTC+1, Paris)",
+      "Europe_Amsterdam": "Europe/Amsterdam (UTC+1, Amsterdam)",
+      "Europe_Warsaw": "Europe/Warsaw (UTC+1, Warsaw)",
+      "Europe_Kyiv": "Europe/Kyiv (UTC+2, Kyiv)",
+      "Europe_Istanbul": "Europe/Istanbul (UTC+3, Istanbul)",
+      "America_New_York": "America/New_York (UTC-5, New York)",
+      "America_Chicago": "America/Chicago (UTC-6, Chicago)",
+      "America_Denver": "America/Denver (UTC-7, Denver)",
+      "America_Los_Angeles": "America/Los_Angeles (UTC-8, Los Angeles / Silicon Valley)",
+      "America_Toronto": "America/Toronto (UTC-5, Toronto)",
+      "America_Sao_Paulo": "America/Sao_Paulo (UTC-3, Sao Paulo)",
+      "Asia_Dubai": "Asia/Dubai (UTC+4, Dubai / UAE)",
+      "Asia_Singapore": "Asia/Singapore (UTC+8, Singapore)",
+      "Asia_Hong_Kong": "Asia/Hong_Kong (UTC+8, Hong Kong)",
+      "Asia_Tokyo": "Asia/Tokyo (UTC+9, Tokyo)",
+      "Asia_Seoul": "Asia/Seoul (UTC+9, Seoul)",
+      "Australia_Sydney": "Australia/Sydney (UTC+10, Sydney)"
+    },
+    "webrtc": {
+      "proxy_only": "Protected (Proxy only, UDP leak blocked)",
+      "disabled": "Disabled completely (WebRTC Disabled)",
+      "real": "Real (Direct IP)"
+    }
   },
   "nav": {
     "profiles": "Profiles",
@@ -479,7 +550,13 @@
     "manifestNotFound": "Selected folder does not contain manifest.json",
     "invalidManifest": "Invalid manifest.json",
     "invalidProfileArchive": "Invalid .hyperion archive format",
-    "invalidBackupFile": "Invalid backup file"
+    "invalidBackupFile": "Invalid backup file",
+    "warmupRunning": "Cookie warm-up is currently running for this profile. Wait until it finishes.",
+    "profileRunningBeforeWarmup": "Profile is currently running. Stop it before starting Cookie Robot.",
+    "profileRunningBeforeImportCookies": "Profile is currently running. Stop it before importing cookies.",
+    "warmupAlreadyRunning": "Cookie warm-up is already running for this profile.",
+    "noValidUrls": "No valid http/https URLs provided",
+    "unknownError": "Unknown error"
   },
   "export": {
     "saveTitle": "Export profile \"{name}\" to .hyperion",

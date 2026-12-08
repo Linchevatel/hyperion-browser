@@ -14,7 +14,13 @@
     "manifestNotFound": "Selected folder does not contain manifest.json",
     "invalidManifest": "Invalid manifest.json",
     "invalidProfileArchive": "Invalid .hyperion archive format",
-    "invalidBackupFile": "Invalid backup file"
+    "invalidBackupFile": "Invalid backup file",
+    "warmupRunning": "Cookie warm-up is currently running for this profile. Wait until it finishes.",
+    "profileRunningBeforeWarmup": "Profile is currently running. Stop it before starting Cookie Robot.",
+    "profileRunningBeforeImportCookies": "Profile is currently running. Stop it before importing cookies.",
+    "warmupAlreadyRunning": "Cookie warm-up is already running for this profile.",
+    "noValidUrls": "No valid http/https URLs provided",
+    "unknownError": "Unknown error"
   },
   "proxy": {
     "specifyHostPort": "Specify host and port",
@@ -35,7 +41,13 @@
   "update": {
     "noDownloadUrl": "Missing update download URL",
     "downloadErrorHttp": "Download error: HTTP {status}",
-    "fileNotFound": "Update file not found or has not been downloaded."
+    "fileNotFound": "Update file not found or has not been downloaded.",
+    "untrustedUrl": "Untrusted update download URL",
+    "urlMismatch": "Download URL does not match the last checked release",
+    "untrustedRedirect": "Untrusted redirect URL for update download",
+    "tooManyRedirects": "Too many redirects while downloading update",
+    "downloadTimeout": "Update download timed out",
+    "appImageOnly": "In-place auto-update is only supported for AppImage builds. Downloaded file: {filePath}"
   },
   "profile": {
     "defaultName": "Profile #{num}",
@@ -46,6 +58,14 @@
   "ext": {
     "customExtension": "Custom extension",
     "unpackedExtension": "Unpacked local extension",
+    "err": {
+      "notFound": "Extension not found in Chrome Web Store (removed or invalid ID)",
+      "httpError": "HTTP error {status}: {reason}",
+      "networkError": "Network error while downloading: {detail}",
+      "mv2Deprecated": "Google has discontinued distribution of this extension (legacy Manifest V2)",
+      "invalidCrx": "Failed to unpack extension (invalid CRX format or corrupted archive)",
+      "extractError": "Archive extraction error: {detail}"
+    },
     "desc": {
       "cookieEditor": "View, export and import session cookies (Netscape/JSON)",
       "clearCache": "1-click clear cache, history and session storage",

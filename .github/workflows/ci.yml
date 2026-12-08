@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  verify:
+    name: Syntax, Unit Tests, i18n & Fingerprint Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax Check (JS & Python)
+        run: |
+          node -c main.js
+          node -c app.js
+          node -c i18n.js
+          node -c i18n-main.js
+          node -c preload.js
+          node -c updater.js
+          node -c fingerprint.js
+          node -c src/main/socks5-bridge.js
+          node -c src/main/chrome-launcher.js
+          node -c src/main/profile-helper.js
+          node -c src/main/geo-lookup.js
+          python3 -B -m py_compile warmup_robot.py cookie_manager.py ext_installer.py
+
+      - name: Run Unit, i18n & Fingerprint Tests
+        run: npm test
+
+      - name: Validate WebGL Presets
+        run: npm run test:webgl

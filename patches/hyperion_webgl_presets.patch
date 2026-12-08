@@ -1,11 +1,66 @@
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index dc2bf3e..0427adc 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -4095,6 +4095,7 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+       "fingerprint-memory",
+       "fingerprint-webgl-renderer",
+       "fingerprint-webgl-vendor",
++      "fingerprint-webgl-preset-b64",
+       "fingerprint-canvas-seed",
+       "fingerprint-audio-seed",
+       "fingerprint-screen-width",
+diff --git a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
+index 9eb36fe..9342b8c 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
+@@ -4836,6 +4836,14 @@ void WebGL2RenderingContextBase::deleteFramebuffer(
+ 
+ ScriptValue WebGL2RenderingContextBase::getParameter(ScriptState* script_state,
+                                                      GLenum pname) {
++  // [Hyperion Antidetect Patch] Includes WebGL2-only pnames and version strings.
++  return ApplyWebGLPresetParameter(
++      script_state, pname, GetParameterWithoutPreset(script_state, pname));
++}
++
++ScriptValue WebGL2RenderingContextBase::GetParameterWithoutPreset(
++    ScriptState* script_state,
++    GLenum pname) {
+   if (isContextLost())
+     return ScriptValue::CreateNull(script_state->GetIsolate());
+   switch (pname) {
+@@ -5048,7 +5056,8 @@ ScriptValue WebGL2RenderingContextBase::getParameter(ScriptState* script_state,
+       return ScriptValue::CreateNull(script_state->GetIsolate());
+ 
+     default:
+-      return WebGLRenderingContextBase::getParameter(script_state, pname);
++      return WebGLRenderingContextBase::GetParameterWithoutPreset(script_state,
++                                                                pname);
+   }
+ }
+ 
+diff --git a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.h b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.h
+index b47dbbb..cfffa94 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.h
++++ b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.h
+@@ -933,6 +933,9 @@ class WebGL2RenderingContextBase : public WebGLRenderingContextBase {
+   void Trace(Visitor*) const override;
+ 
+  protected:
++  // [Hyperion Antidetect Patch] Delegate common pnames without double spoofing.
++  ScriptValue GetParameterWithoutPreset(ScriptState*, GLenum);
++
+   friend class V8WebGL2RenderingContext;
+   friend class WebGLSync;
+ 
 diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+index 9f6b83b..bcf32f4 100644
 --- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
 +++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
-@@ -25,6 +25,21 @@
- 
+@@ -26,6 +26,21 @@
  #include "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h"
  #include "base/command_line.h"
-+
+ 
 +#include <array>
 +#include <cmath>
 +#include <cstdint>
@@ -20,10 +75,11 @@ diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_ba
 +#include "base/strings/string_number_conversions.h"
 +#include "base/strings/string_util.h"
 +#include "base/values.h"
- 
++
  #include <inttypes.h>
  
-@@ -206,6 +221,183 @@
+ #include <memory>
+@@ -208,6 +223,183 @@ unsigned WebGLRenderingContextBase::max_active_webgl_contexts_on_worker_ = 0;
  
  namespace {
  
@@ -207,7 +263,7 @@ diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_ba
  enum class WebGLANGLEImplementation {
    // These values are persisted to logs. Entries should not be renumbered and
    // numeric values should never be reused.
-@@ -3881,7 +4073,12 @@
+@@ -3976,7 +4168,12 @@ ScriptObject WebGLRenderingContextBase::getExtension(ScriptState* script_state,
      UseCounter::Count(context, WebFeature::kWebGLDebugRendererInfo);
    }
  
@@ -221,7 +277,7 @@ diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_ba
    return ScriptObject(
        script_state->GetIsolate(),
        ToV8Traits<IDLNullable<WebGLExtension>>::ToV8(script_state, extension));
-@@ -3988,8 +4185,45 @@
+@@ -4083,8 +4280,45 @@ void WebGLRenderingContextBase::RecordANGLEImplementation() {
                              webgl_angle_implementation);
  }
  
@@ -267,7 +323,7 @@ diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_ba
    if (isContextLost())
      return ScriptValue::CreateNull(script_state->GetIsolate());
    const int kIntZero = 0;
-@@ -4202,6 +4436,7 @@
+@@ -4297,6 +4531,7 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
      case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:
        if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
          // [Hyperion Antidetect Patch]
@@ -275,7 +331,7 @@ diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_ba
          auto* cmd = base::CommandLine::ForCurrentProcess();
          if (cmd && cmd->HasSwitch("fingerprint-webgl-renderer")) {
            return WebGLAny(script_state, String::FromUtf8(cmd->GetSwitchValueASCII("fingerprint-webgl-renderer")));
-@@ -4216,6 +4451,7 @@
+@@ -4311,6 +4546,7 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
      case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:
        if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
          // [Hyperion Antidetect Patch] Override unmasked vendor
@@ -283,7 +339,7 @@ diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_ba
          auto* cmd = base::CommandLine::ForCurrentProcess();
          if (cmd && cmd->HasSwitch("fingerprint-webgl-vendor")) {
            return WebGLAny(script_state, String::FromUtf8(cmd->GetSwitchValueASCII("fingerprint-webgl-vendor")));
-@@ -4517,6 +4753,23 @@
+@@ -4612,6 +4848,23 @@ WebGLShaderPrecisionFormat* WebGLRenderingContextBase::getShaderPrecisionFormat(
        return nullptr;
    }
  
@@ -307,12 +363,10 @@ diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_ba
    GLint range[2] = {0, 0};
    GLint precision = 0;
    ContextGL()->GetShaderPrecisionFormat(shader_type, precision_type, range,
-@@ -4542,6 +4795,23 @@
-     if (ExtensionSupportedAndAllowed(tracker)) {
-       result.push_back(tracker->ExtensionName());
+@@ -4640,6 +4893,23 @@ WebGLRenderingContextBase::getSupportedExtensions() {
      }
-+  }
-+
+   }
+ 
 +  // [Hyperion Antidetect Patch] Preset order, native canonical names.
 +  // Unsupported preset entries are omitted rather than advertised falsely.
 +  if (const auto* requested = HyperionWebGLExtensions(IsWebGL2())) {
@@ -328,13 +382,16 @@ diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_ba
 +      }
 +    }
 +    return masked;
-   }
- 
++  }
++
    return result;
+ }
+ 
 diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
+index 016013b..7be954a 100644
 --- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
 +++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
-@@ -1147,6 +1147,11 @@
+@@ -1145,6 +1145,11 @@ class MODULES_EXPORT WebGLRenderingContextBase
    GLenumHashSet supported_types_;
    GLenumHashSet supported_tex_image_source_types_;
  
@@ -346,55 +403,3 @@ diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_ba
    // Helpers for getParameter and others
    ScriptValue GetBooleanParameter(ScriptState*, GLenum);
    ScriptValue GetBooleanArrayParameter(ScriptState*, GLenum);
-diff --git a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
---- a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
-+++ b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
-@@ -4838,6 +4838,14 @@
- 
- ScriptValue WebGL2RenderingContextBase::getParameter(ScriptState* script_state,
-                                                      GLenum pname) {
-+  // [Hyperion Antidetect Patch] Includes WebGL2-only pnames and version strings.
-+  return ApplyWebGLPresetParameter(
-+      script_state, pname, GetParameterWithoutPreset(script_state, pname));
-+}
-+
-+ScriptValue WebGL2RenderingContextBase::GetParameterWithoutPreset(
-+    ScriptState* script_state,
-+    GLenum pname) {
-   if (isContextLost())
-     return ScriptValue::CreateNull(script_state->GetIsolate());
-   switch (pname) {
-@@ -5050,7 +5058,8 @@
-       return ScriptValue::CreateNull(script_state->GetIsolate());
- 
-     default:
--      return WebGLRenderingContextBase::getParameter(script_state, pname);
-+      return WebGLRenderingContextBase::GetParameterWithoutPreset(script_state,
-+                                                                pname);
-   }
- }
- 
-diff --git a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.h b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.h
---- a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.h
-+++ b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.h
-@@ -933,6 +933,9 @@
-   void Trace(Visitor*) const override;
- 
-  protected:
-+  // [Hyperion Antidetect Patch] Delegate common pnames without double spoofing.
-+  ScriptValue GetParameterWithoutPreset(ScriptState*, GLenum);
-+
-   friend class V8WebGL2RenderingContext;
-   friend class WebGLSync;
- 
-diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
---- a/content/browser/renderer_host/render_process_host_impl.cc
-+++ b/content/browser/renderer_host/render_process_host_impl.cc
-@@ -4047,6 +4047,7 @@
-       "fingerprint-memory",
-       "fingerprint-webgl-renderer",
-       "fingerprint-webgl-vendor",
-+      "fingerprint-webgl-preset-b64",
-       "fingerprint-canvas-seed",
-       "fingerprint-audio-seed",
-       "fingerprint-screen-width",

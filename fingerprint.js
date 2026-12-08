@@ -632,24 +632,24 @@ const RESOLUTIONS = [
   { width: 393, height: 852, label: "393 x 852 (Apple iPhone 15 Pro / 15 / 14 Pro)" },
   { width: 390, height: 844, label: "390 x 844 (Apple iPhone 14 / 13 / 12)" },
   { width: 412, height: 892, label: "412 x 892 (Google Pixel 8 Pro / Pixel 7 Pro)" },
-  { width: 360, height: 800, label: "360 x 800 (Samsung Galaxy A-серия)" },
-  { width: 384, height: 854, label: "384 x 854 (Sony Xperia / Компактные Android)" },
+  { width: 360, height: 800, label: "360 x 800 (Samsung Galaxy A-Series)", labelKey: "fpDict.res.360x800" },
+  { width: 384, height: 854, label: "384 x 854 (Sony Xperia / Compact Android)", labelKey: "fpDict.res.384x854" },
 
   // Mobile Tablets
   { width: 1024, height: 1366, label: "1024 x 1366 (Apple iPad Pro 12.9)" },
   { width: 834, height: 1194, label: "834 x 1194 (Apple iPad Pro 11 / Air)" },
   { width: 800, height: 1280, label: "800 x 1280 (Samsung Galaxy Tab S9)" },
   // 16:9 Standard & High-End Desktop
-  { width: 1920, height: 1080, label: "1920 x 1080 (FHD 16:9 - Популярный десктоп)" },
-  { width: 2560, height: 1440, label: "2560 x 1440 (2K QHD 16:9 - Геймерский монитор)" },
-  { width: 3840, height: 2160, label: "3840 x 2160 (4K UHD 16:9 - Высокое разрешение)" },
+  { width: 1920, height: 1080, label: "1920 x 1080 (FHD 16:9 - Popular Desktop)", labelKey: "fpDict.res.1920x1080" },
+  { width: 2560, height: 1440, label: "2560 x 1440 (2K QHD 16:9 - Gaming Monitor)", labelKey: "fpDict.res.2560x1440" },
+  { width: 3840, height: 2160, label: "3840 x 2160 (4K UHD 16:9 - High Resolution)", labelKey: "fpDict.res.3840x2160" },
   { width: 1600, height: 900, label: "1600 x 900 (HD+ 16:9)" },
-  { width: 1366, height: 768, label: "1366 x 768 (WXGA 16:9 - Бюджетные ноутбуки)" },
+  { width: 1366, height: 768, label: "1366 x 768 (WXGA 16:9 - Budget Laptops)", labelKey: "fpDict.res.1366x768" },
   { width: 1280, height: 720, label: "1280 x 720 (HD 16:9)" },
 
   // Laptops (Windows / Ultrabooks)
-  { width: 1536, height: 864, label: "1536 x 864 (Современные Windows ноутбуки 125%)" },
-  { width: 1920, height: 1200, label: "1920 x 1200 (WUXGA 16:10 - Бизнес ноутбуки)" },
+  { width: 1536, height: 864, label: "1536 x 864 (Modern Windows Laptops 125%)", labelKey: "fpDict.res.1536x864" },
+  { width: 1920, height: 1200, label: "1920 x 1200 (WUXGA 16:10 - Business Laptops)", labelKey: "fpDict.res.1920x1200" },
   { width: 2256, height: 1504, label: "2256 x 1504 (Surface Laptop 3:2)" },
   { width: 2880, height: 1920, label: "2880 x 1920 (Surface Pro 3:2)" },
 
@@ -658,12 +658,12 @@ const RESOLUTIONS = [
   { width: 3024, height: 1964, label: "3024 x 1964 (MacBook Pro 14\" M1/M2/M3 Liquid Retina)" },
   { width: 2880, height: 1800, label: "2880 x 1800 (MacBook Pro 15\" Retina)" },
   { width: 2560, height: 1600, label: "2560 x 1600 (MacBook Pro 13\" / Air 13\" Retina)" },
-  { width: 1680, height: 1050, label: "1680 x 1050 (MacBook Pro 15\" Масштабированное)" },
-  { width: 1440, height: 900, label: "1440 x 900 (MacBook Air 13\" Стандартное)" },
+  { width: 1680, height: 1050, label: "1680 x 1050 (MacBook Pro 15\" Scaled)", labelKey: "fpDict.res.1680x1050" },
+  { width: 1440, height: 900, label: "1440 x 900 (MacBook Air 13\" Standard)", labelKey: "fpDict.res.1440x900" },
 
   // Ultrawide
-  { width: 3440, height: 1440, label: "3440 x 1440 (UWQHD 21:9 - Ультраширокий)" },
-  { width: 2560, height: 1080, label: "2560 x 1080 (WFHD 21:9 - Ультраширокий)" },
+  { width: 3440, height: 1440, label: "3440 x 1440 (UWQHD 21:9 - Ultrawide)", labelKey: "fpDict.res.3440x1440" },
+  { width: 2560, height: 1080, label: "2560 x 1080 (WFHD 21:9 - Ultrawide)", labelKey: "fpDict.res.2560x1080" },
   { width: 5120, height: 1440, label: "5120 x 1440 (Dual QHD 32:9 - Super Ultrawide)" }
 ];
 
@@ -671,27 +671,27 @@ const CPU_CORES_LIST = [2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 64];
 const RAM_LIST = [4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128];
 
 const TIMEZONES = [
-  { id: "auto", label: "Автоматически (по IP адресу прокси)" },
-  { id: "Europe/Moscow", label: "Europe/Moscow (UTC+3, Москва)" },
-  { id: "Europe/London", label: "Europe/London (UTC+0, Лондон)" },
-  { id: "Europe/Berlin", label: "Europe/Berlin (UTC+1, Берлин / Франкфурт)" },
-  { id: "Europe/Paris", label: "Europe/Paris (UTC+1, Париж)" },
-  { id: "Europe/Amsterdam", label: "Europe/Amsterdam (UTC+1, Амстердам)" },
-  { id: "Europe/Warsaw", label: "Europe/Warsaw (UTC+1, Варшава)" },
-  { id: "Europe/Kyiv", label: "Europe/Kyiv (UTC+2, Киев)" },
-  { id: "Europe/Istanbul", label: "Europe/Istanbul (UTC+3, Стамбул)" },
-  { id: "America/New_York", label: "America/New_York (UTC-5, Нью-Йорк)" },
-  { id: "America/Chicago", label: "America/Chicago (UTC-6, Чикаго)" },
-  { id: "America/Denver", label: "America/Denver (UTC-7, Денвер)" },
-  { id: "America/Los_Angeles", label: "America/Los_Angeles (UTC-8, Лос-Анджелес / Силиконовая долина)" },
-  { id: "America/Toronto", label: "America/Toronto (UTC-5, Торонто)" },
-  { id: "America/Sao_Paulo", label: "America/Sao_Paulo (UTC-3, Сан-Паулу)" },
-  { id: "Asia/Dubai", label: "Asia/Dubai (UTC+4, Дубай / ОАЭ)" },
-  { id: "Asia/Singapore", label: "Asia/Singapore (UTC+8, Сингапур)" },
-  { id: "Asia/Hong_Kong", label: "Asia/Hong_Kong (UTC+8, Гонконг)" },
-  { id: "Asia/Tokyo", label: "Asia/Tokyo (UTC+9, Токио)" },
-  { id: "Asia/Seoul", label: "Asia/Seoul (UTC+9, Сеул)" },
-  { id: "Australia/Sydney", label: "Australia/Sydney (UTC+10, Сидней)" }
+  { id: "auto", label: "Automatic (by proxy IP address)", labelKey: "fpDict.tz.auto" },
+  { id: "Europe/Moscow", label: "Europe/Moscow (UTC+3, Moscow)", labelKey: "fpDict.tz.Europe_Moscow" },
+  { id: "Europe/London", label: "Europe/London (UTC+0, London)", labelKey: "fpDict.tz.Europe_London" },
+  { id: "Europe/Berlin", label: "Europe/Berlin (UTC+1, Berlin / Frankfurt)", labelKey: "fpDict.tz.Europe_Berlin" },
+  { id: "Europe/Paris", label: "Europe/Paris (UTC+1, Paris)", labelKey: "fpDict.tz.Europe_Paris" },
+  { id: "Europe/Amsterdam", label: "Europe/Amsterdam (UTC+1, Amsterdam)", labelKey: "fpDict.tz.Europe_Amsterdam" },
+  { id: "Europe/Warsaw", label: "Europe/Warsaw (UTC+1, Warsaw)", labelKey: "fpDict.tz.Europe_Warsaw" },
+  { id: "Europe/Kyiv", label: "Europe/Kyiv (UTC+2, Kyiv)", labelKey: "fpDict.tz.Europe_Kyiv" },
+  { id: "Europe/Istanbul", label: "Europe/Istanbul (UTC+3, Istanbul)", labelKey: "fpDict.tz.Europe_Istanbul" },
+  { id: "America/New_York", label: "America/New_York (UTC-5, New York)", labelKey: "fpDict.tz.America_New_York" },
+  { id: "America/Chicago", label: "America/Chicago (UTC-6, Chicago)", labelKey: "fpDict.tz.America_Chicago" },
+  { id: "America/Denver", label: "America/Denver (UTC-7, Denver)", labelKey: "fpDict.tz.America_Denver" },
+  { id: "America/Los_Angeles", label: "America/Los_Angeles (UTC-8, Los Angeles / Silicon Valley)", labelKey: "fpDict.tz.America_Los_Angeles" },
+  { id: "America/Toronto", label: "America/Toronto (UTC-5, Toronto)", labelKey: "fpDict.tz.America_Toronto" },
+  { id: "America/Sao_Paulo", label: "America/Sao_Paulo (UTC-3, Sao Paulo)", labelKey: "fpDict.tz.America_Sao_Paulo" },
+  { id: "Asia/Dubai", label: "Asia/Dubai (UTC+4, Dubai / UAE)", labelKey: "fpDict.tz.Asia_Dubai" },
+  { id: "Asia/Singapore", label: "Asia/Singapore (UTC+8, Singapore)", labelKey: "fpDict.tz.Asia_Singapore" },
+  { id: "Asia/Hong_Kong", label: "Asia/Hong_Kong (UTC+8, Hong Kong)", labelKey: "fpDict.tz.Asia_Hong_Kong" },
+  { id: "Asia/Tokyo", label: "Asia/Tokyo (UTC+9, Tokyo)", labelKey: "fpDict.tz.Asia_Tokyo" },
+  { id: "Asia/Seoul", label: "Asia/Seoul (UTC+9, Seoul)", labelKey: "fpDict.tz.Asia_Seoul" },
+  { id: "Australia/Sydney", label: "Australia/Sydney (UTC+10, Sydney)", labelKey: "fpDict.tz.Australia_Sydney" }
 ];
 
 const LOCALES = [
@@ -712,9 +712,9 @@ const LOCALES = [
 ];
 
 const WEBRTC_MODES = [
-  { id: "proxy_only", label: "Защищенный (Только через прокси, UDP-leak заблокирован)" },
-  { id: "disabled", label: "Отключен полностью (WebRTC Disabled)" },
-  { id: "real", label: "Реальный (Прямой IP)" }
+  { id: "proxy_only", label: "Protected (Proxy only, UDP leak blocked)", labelKey: "fpDict.webrtc.proxy_only" },
+  { id: "disabled", label: "Disabled completely (WebRTC Disabled)", labelKey: "fpDict.webrtc.disabled" },
+  { id: "real", label: "Real (Direct IP)", labelKey: "fpDict.webrtc.real" }
 ];
 
 // OS User Agents Library
@@ -826,7 +826,8 @@ function getKitDictionaries() {
           vendor: kit.webgl.vendor,
           renderer: kit.webgl.renderer,
           gl_vendor: kit.webgl.vendor,
-          gl_renderer: kit.webgl.renderer
+          gl_renderer: kit.webgl.renderer,
+          preset: kit.webgl.preset || null
         });
       }
       for (const d of (kit.displays || [])) {
@@ -1095,6 +1096,9 @@ function generateFingerprint(osName = "windows", profileId = null, browserVersio
       if (overrides.webgl.unmasked_vendor) {
         fp.webgl.unmasked_vendor = overrides.webgl.unmasked_vendor;
         fp.webgl.vendor = overrides.webgl.unmasked_vendor;
+      }
+      if (overrides.webgl.preset !== undefined) {
+        fp.webgl.preset = overrides.webgl.preset;
       }
     }
     if (overrides.timezone) fp.timezone = overrides.timezone;

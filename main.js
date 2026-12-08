@@ -20,6 +20,17 @@ const {
 } = require('./fingerprint');
 const updater = require('./updater');
 const i18nMain = require('./i18n-main');
+const { createSocks5Bridge, createHttpAuthBridge } = require('./src/main/socks5-bridge');
+const { queryProxyGeo } = require('./src/main/geo-lookup');
+const {
+  validateHttpUrl,
+  cleanStaleProfileLocks,
+  setupProfileFontConfig,
+  buildChromeArgs,
+  clearProfileCaches,
+  gracefulTerminateProcess
+} = require('./src/main/chrome-launcher');
+const { ensureProfileHelperExtension } = require('./src/main/profile-helper');
 
 function getPythonScriptPath(scriptName) {
   // 1. Check unpacked asar path
@@ -154,7 +165,21 @@ if (!fs.existsSync(EXTENSIONS_DIR)) fs.mkdirSync(EXTENSIONS_DIR, { recursive: tr
 let mainWindow = null;
 const RUNNING_PROCESSES = new Map(); // id -> ChildProcess
 const START_TIMES = new Map(); // id -> timestamp
-const RUNNING_BRIDGES = new Map(); // id -> net.Server
+const RUNNING_BRIDGES = new Map(); // id -> { server, port, close }
+const WARMUP_PROCESSES = new Map(); // id -> ChildProcess
+const WARMUP_ACTIVE = new Set(); // id currently preparing/running warmup
+const STARTING_PROFILES = new Set(); // id currently preparing/spawning browser
+
+function isProfileProcessRunning(id) {
+  const proc = RUNNING_PROCESSES.get(id);
+  return Boolean(proc && proc.exitCode === null && proc.signalCode === null);
+}
+
+function isProfileWarmingUp(id) {
+  if (WARMUP_ACTIVE.has(id)) return true;
+  const proc = WARMUP_PROCESSES.get(id);
+  return Boolean(proc && proc.exitCode === null && proc.signalCode === null);
+}
 
 // Helper storage functions with atomic write and backup protection
 function readJson(file, def = []) {
@@ -463,31 +488,24 @@ async function fullyTerminateAndPurgeProfile(id) {
     try { RUNNING_BRIDGES.get(id).close(); } catch (e) {}
     RUNNING_BRIDGES.delete(id);
   }
-  // 1. Terminate running process and process tree
-  if (RUNNING_PROCESSES.has(id)) {
-    const proc = RUNNING_PROCESSES.get(id);
-    try {
-      if (proc && proc.pid) {
-        try { process.kill(-proc.pid, 'SIGKILL'); } catch (e) {
-          try { proc.kill('SIGKILL'); } catch (e2) {}
-        }
-      }
-    } catch (e) {}
-    RUNNING_PROCESSES.delete(id);
-    START_TIMES.delete(id);
+  const warmupProc = WARMUP_PROCESSES.get(id);
+  WARMUP_PROCESSES.delete(id);
+  WARMUP_ACTIVE.delete(id);
+  if (warmupProc) {
+    await gracefulTerminateProcess(warmupProc, { graceMs: 2000 });
   }
 
-  // Ensure no lingering background chrome processes for this profile
-  try {
-    const { execFileSync } = require('child_process');
-    execFileSync('pkill', ['-9', '-f', `profile_${id}`], { stdio: 'ignore' });
-  } catch (e) {}
+  const profileDir = path.join(PROFILES_DATA_DIR, `profile_${id}`);
+  const proc = RUNNING_PROCESSES.get(id);
+  RUNNING_PROCESSES.delete(id);
+  START_TIMES.delete(id);
+
+  await gracefulTerminateProcess(proc, { profileId: id, profileDir, graceMs: 1500 });
 
   // Micro delay for OS file locks release
   await new Promise(r => setTimeout(r, 80));
 
   // 2. Recursively and completely remove profile data directory
-  const profileDir = path.join(PROFILES_DATA_DIR, `profile_${id}`);
   if (fs.existsSync(profileDir)) {
     try {
       fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -525,26 +543,11 @@ ipcMain.handle('clone-profile', async (event, id) => {
 });
 
 ipcMain.handle('open-profile-folder', async (event, id) => {
-  const chromeInfo = getChromeBinary();
-  if (!chromeInfo.exists) {
-    const binName = process.platform === 'win32' ? 'chrome.exe' : 'chrome';
-    throw new Error(i18nMain.t('err.chromeNotFound', { binName }));
-  }
-  const CHROME_BIN = chromeInfo.path;
-
   const profileDir = path.join(PROFILES_DATA_DIR, `profile_${id}`);
   if (!fs.existsSync(profileDir)) fs.mkdirSync(profileDir, { recursive: true });
 
   // Clean stale Chromium single-process locks
-  const lockFiles = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
-  for (const f of lockFiles) {
-    const lockPath = path.join(profileDir, f);
-    try {
-      if (fs.existsSync(lockPath) || fs.lstatSync(lockPath).isSymbolicLink()) {
-        fs.unlinkSync(lockPath);
-      }
-    } catch (e) {}
-  }
+  cleanStaleProfileLocks(profileDir);
   shell.openPath(profileDir);
   return { success: true };
 });
@@ -552,336 +555,13 @@ ipcMain.handle('open-profile-folder', async (event, id) => {
 // ==========================================
 // IPC HANDLERS: LAUNCH & PROCESS
 // ==========================================
-function queryProxyGeo(proxy) {
-  return new Promise((resolve) => {
-    if (!proxy || !proxy.host || !proxy.port) return resolve(null);
-    let proxyUrl = '';
-    const proto = proxy.protocol || 'socks5';
-    if (proxy.user && proxy.pass) {
-      proxyUrl = `${proto}://${encodeURIComponent(proxy.user)}:${encodeURIComponent(proxy.pass)}@${proxy.host}:${proxy.port}`;
-    } else {
-      proxyUrl = `${proto}://${proxy.host}:${proxy.port}`;
-    }
 
-    const curlArgs = ['-s', '--max-time', '8', '-x', proxyUrl, 'http://ip-api.com/json'];
-    execFile('curl', curlArgs, (err, stdout) => {
-      if (err) return resolve(null);
-      try {
-        const data = JSON.parse(stdout);
-        if (data && data.status === 'success') {
-          resolve(data);
-        } else {
-          resolve(null);
-        }
-      } catch (e) {
-        resolve(null);
-      }
-    });
-  });
-}
 
-function createSocks5Bridge(remoteHost, remotePort, user, pass) {
-  const server = net.createServer((clientSocket) => {
-    let remoteSocket = null;
-
-    clientSocket.once('data', (initialData) => {
-      const headerStr = initialData.toString('utf-8');
-      const firstLine = headerStr.split('\r\n')[0];
-      const match = firstLine.match(/^(CONNECT|[A-Z]+)\s+(https?:\/\/)?([^:\/\s]+):?(\d+)?/i);
-
-      if (!match) {
-        clientSocket.destroy();
-        return;
-      }
-
-      const method = match[1].toUpperCase();
-      let targetHost = match[3];
-      let targetPort = parseInt(match[4] || (method === 'CONNECT' ? '443' : '80'), 10);
-
-      remoteSocket = net.connect(remotePort, remoteHost, () => {
-        remoteSocket.write(Buffer.from([0x05, 0x01, 0x02]));
-      });
-
-      let state = 'GREET';
-
-      const dataHandler = (chunk) => {
-        if (state === 'GREET') {
-          if (chunk[0] !== 0x05 || chunk[1] !== 0x02) {
-            clientSocket.destroy();
-            remoteSocket.destroy();
-            return;
-          }
-          const uBuf = Buffer.from(user);
-          const pBuf = Buffer.from(pass);
-          const authBuf = Buffer.concat([
-            Buffer.from([0x01, uBuf.length]),
-            uBuf,
-            Buffer.from([pBuf.length]),
-            pBuf
-          ]);
-          state = 'AUTH';
-          remoteSocket.write(authBuf);
-        } else if (state === 'AUTH') {
-          if (chunk[1] !== 0x00) {
-            clientSocket.destroy();
-            remoteSocket.destroy();
-            return;
-          }
-          const hBuf = Buffer.from(targetHost);
-          const reqBuf = Buffer.concat([
-            Buffer.from([0x05, 0x01, 0x00, 0x03, hBuf.length]),
-            hBuf,
-            Buffer.from([(targetPort >> 8) & 0xff, targetPort & 0xff])
-          ]);
-          state = 'CONNECT';
-          remoteSocket.write(reqBuf);
-        } else if (state === 'CONNECT') {
-          if (chunk[1] !== 0x00) {
-            clientSocket.destroy();
-            remoteSocket.destroy();
-            return;
-          }
-          state = 'STREAM';
-          remoteSocket.removeListener('data', dataHandler);
-
-          if (method === 'CONNECT') {
-            clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n', () => {
-              clientSocket.pipe(remoteSocket);
-              remoteSocket.pipe(clientSocket);
-            });
-          } else {
-            remoteSocket.write(initialData);
-            clientSocket.pipe(remoteSocket);
-            remoteSocket.pipe(clientSocket);
-          }
-        }
-      };
-
-      remoteSocket.on('data', dataHandler);
-      remoteSocket.on('error', () => clientSocket.destroy());
-      remoteSocket.on('close', () => clientSocket.destroy());
-      clientSocket.on('error', () => remoteSocket && remoteSocket.destroy());
-      clientSocket.on('close', () => remoteSocket && remoteSocket.destroy());
-    });
-  });
-
-  return new Promise((resolve, reject) => {
-    server.listen(0, '127.0.0.1', () => {
-      resolve({ server, port: server.address().port });
-    });
-    server.on('error', reject);
-  });
-}
-
-function ensureProfileHelperExtension(profileDir, user, pass, os = 'windows', profileId = '', speechVoices = []) {
-  const extDir = path.join(profileDir, 'profile_helper_ext');
-  if (!fs.existsSync(extDir)) fs.mkdirSync(extDir, { recursive: true });
-
-  const manifest = {
-    name: 'Hyperion Profile Helper',
-    version: '1.0.4',
-    manifest_version: 3,
-    description: 'Hyperion profile helper for media spoofing and proxy authentication',
-    permissions: [
-      'storage'
-    ],
-    host_permissions: [
-      '<all_urls>'
-    ],
-    content_scripts: [
-      {
-        matches: ['<all_urls>'],
-        js: ['content.js'],
-        run_at: 'document_start',
-        all_frames: true,
-        match_about_blank: true,
-        world: 'MAIN'
-      }
-    ]
-  };
-
-  let backgroundJs = '// Hyperion Profile Helper\n';
-  if (user && pass) {
-    manifest.permissions.push('webRequest', 'webRequestAuthProvider');
-    manifest.background = {
-      service_worker: 'background.js'
-    };
-    backgroundJs = `chrome.webRequest.onAuthRequired.addListener(
-  function(details) {
-    return {
-      authCredentials: {
-        username: ${JSON.stringify(user)},
-        password: ${JSON.stringify(pass)}
-      }
-    };
-  },
-  { urls: ["<all_urls>"] },
-  ['blocking']
-);
-`;
-  }
-
-  // Generate deterministic device IDs and group IDs per profile
-  const seed = profileId || crypto.randomUUID();
-  const h = (suffix) => crypto.createHash('sha256').update(seed + suffix).digest('hex');
-
-  let devTemplates = [];
-  const targetOs = (os || 'windows').toLowerCase();
-
-  if (targetOs === 'macos') {
-    const audioInG = h('_mac_mic_grp');
-    const audioOutG = h('_mac_spk_grp');
-    const videoG = h('_mac_cam_grp');
-    devTemplates = [
-      { deviceId: 'default', kind: 'audioinput', label: 'Default - MacBook Microphone (Built-in)', groupId: audioInG },
-      { deviceId: h('_mic_1'), kind: 'audioinput', label: 'MacBook Microphone (Built-in)', groupId: audioInG },
-      { deviceId: 'default', kind: 'audiooutput', label: 'Default - MacBook Speakers (Built-in)', groupId: audioOutG },
-      { deviceId: h('_spk_1'), kind: 'audiooutput', label: 'MacBook Speakers (Built-in)', groupId: audioOutG },
-      { deviceId: h('_cam_1'), kind: 'videoinput', label: 'FaceTime HD Camera', groupId: videoG }
-    ];
-  } else if (targetOs === 'android' || targetOs === 'ios') {
-    const audioG = h('_mob_aud_grp');
-    const vidFrontG = h('_mob_cam_f');
-    const vidBackG = h('_mob_cam_b');
-    devTemplates = [
-      { deviceId: 'default', kind: 'audioinput', label: 'Default - Internal Microphone', groupId: audioG },
-      { deviceId: h('_mic_1'), kind: 'audioinput', label: 'Internal Microphone', groupId: audioG },
-      { deviceId: 'default', kind: 'audiooutput', label: 'Default - Receiver/Speaker', groupId: audioG },
-      { deviceId: h('_spk_1'), kind: 'audiooutput', label: 'Internal Speaker', groupId: audioG },
-      { deviceId: h('_cam_back'), kind: 'videoinput', label: 'Back Camera', groupId: vidBackG },
-      { deviceId: h('_cam_front'), kind: 'videoinput', label: 'Front Camera', groupId: vidFrontG }
-    ];
-  } else {
-    // Windows / default
-    const audioInG = h('_win_mic_grp');
-    const audioOutG = h('_win_spk_grp');
-    const videoG = h('_win_cam_grp');
-    devTemplates = [
-      { deviceId: 'default', kind: 'audioinput', label: 'Default - Microphone (Realtek High Definition Audio)', groupId: audioInG },
-      { deviceId: 'communications', kind: 'audioinput', label: 'Communications - Microphone (Realtek High Definition Audio)', groupId: audioInG },
-      { deviceId: h('_mic_1'), kind: 'audioinput', label: 'Microphone (Realtek High Definition Audio)', groupId: audioInG },
-      { deviceId: 'default', kind: 'audiooutput', label: 'Default - Speakers (Realtek High Definition Audio)', groupId: audioOutG },
-      { deviceId: 'communications', kind: 'audiooutput', label: 'Communications - Speakers (Realtek High Definition Audio)', groupId: audioOutG },
-      { deviceId: h('_spk_1'), kind: 'audiooutput', label: 'Speakers (Realtek High Definition Audio)', groupId: audioOutG },
-      { deviceId: h('_cam_1'), kind: 'videoinput', label: 'Integrated Camera', groupId: videoG }
-    ];
-  }
-
-  // Parse "name:lang:scope" voice definitions from hardware kit
-  const parsedVoices = (speechVoices || []).map(v => {
-    const parts = String(v).split(':');
-    return { name: parts[0] || '', lang: parts[1] || 'en-US', local: parts[2] !== 'remote' };
-  }).filter(v => v.name);
-
-  // Realistic Media Devices content script directly in page execution context
-  const contentJs = `(function() {
-  try {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
-    const fakeDevs = ${JSON.stringify(devTemplates)};
-
-    const origEnumerate = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
-    const patchedEnumerate = async function enumerateDevices() {
-      try {
-        const real = await origEnumerate();
-        // If real devices are present and not leaking Linux subsystem (pulse/alsa), allow real
-        if (real && real.length > 0 && !real.some(d => d.label && (d.label.toLowerCase().includes('pulse') || d.label.toLowerCase().includes('alsa') || d.label.toLowerCase().includes('pipewire')))) {
-          return real;
-        }
-      } catch(e) {}
-
-      return fakeDevs.map(d => ({
-        deviceId: d.deviceId,
-        kind: d.kind,
-        label: d.label,
-        groupId: d.groupId,
-        toJSON: function() {
-          return { deviceId: this.deviceId, kind: this.kind, label: this.label, groupId: this.groupId };
-        }
-      }));
-    };
-
-    try {
-      Object.defineProperty(patchedEnumerate, 'name', { value: 'enumerateDevices' });
-      patchedEnumerate.toString = function toString() { return 'function enumerateDevices() { [native code] }'; };
-    } catch(e) {}
-
-    navigator.mediaDevices.enumerateDevices = patchedEnumerate;
-  } catch(e) {}
-
-  // ── Speech voices spoofing (OS-realistic voice list from hardware kit) ──
-  try {
-    const voiceDefs = ${JSON.stringify(parsedVoices)};
-    if (voiceDefs.length > 0 && 'speechSynthesis' in window && typeof SpeechSynthesisVoice !== 'undefined') {
-      const synth = window.speechSynthesis;
-      const fakeVoices = voiceDefs.map((v, i) => {
-        const voice = {
-          voiceURI: v.name,
-          name: v.name,
-          lang: v.lang,
-          default: i === 0,
-          localService: v.local !== false
-        };
-        // Own data properties shadow prototype accessors; instanceof passes
-        try { Object.setPrototypeOf(voice, SpeechSynthesisVoice.prototype); } catch(e) {}
-        return voice;
-      });
-      const nativeGetVoices = function getVoices() { return fakeVoices.slice(); };
-      try {
-        Object.defineProperty(nativeGetVoices, 'name', { value: 'getVoices' });
-        nativeGetVoices.toString = function toString() { return 'function getVoices() { [native code] }'; };
-      } catch(e) {}
-      Object.defineProperty(synth, 'getVoices', { value: nativeGetVoices, configurable: true, writable: true });
-    }
-  } catch(e) {}
-})();
-`;
-
-  fs.writeFileSync(path.join(extDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
-  fs.writeFileSync(path.join(extDir, 'background.js'), backgroundJs);
-  fs.writeFileSync(path.join(extDir, 'content.js'), contentJs);
-  return extDir;
-}
-
-async function startProfileProcess(id, customUrls = null) {
-  const profiles = readJson(PROFILES_FILE, []);
-  const p = profiles.find(x => x.id === id);
-  if (!p) throw new Error(i18nMain.t('err.profileNotFound'));
-
-  const chromeInfo = getChromeBinary();
-  if (!chromeInfo.exists) {
-    const binName = process.platform === 'win32' ? 'chrome.exe' : 'chrome';
-    throw new Error(i18nMain.t('err.chromeNotFound', { binName }));
-  }
-  const CHROME_BIN = chromeInfo.path;
-
+async function prepareProfileLaunchContext(p, { id, profiles, customUrls = null, includeUrls = true, trackBridge = true } = {}) {
   const profileDir = path.join(PROFILES_DATA_DIR, `profile_${id}`);
   if (!fs.existsSync(profileDir)) fs.mkdirSync(profileDir, { recursive: true });
 
-  const isAlreadyRunning = RUNNING_PROCESSES.has(id) && !RUNNING_PROCESSES.get(id).killed && RUNNING_PROCESSES.get(id).exitCode === null;
-
-  if (isAlreadyRunning && (!customUrls || customUrls.length === 0)) {
-    return { status: 'already_running', pid: RUNNING_PROCESSES.get(id).pid };
-  }
-
-  if (isAlreadyRunning && customUrls && customUrls.length > 0) {
-    const forwardProc = spawn(CHROME_BIN, [`--user-data-dir=${profileDir}`, ...customUrls], {
-      detached: true,
-      stdio: 'ignore'
-    });
-    forwardProc.unref();
-    return { status: 'urls_opened', pid: RUNNING_PROCESSES.get(id).pid };
-  }
-
-  // Stale lock cleanup to prevent browser launch hanging after SIGKILL/crash
-  const staleLocks = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
-  for (const sl of staleLocks) {
-    const lockPath = path.join(profileDir, sl);
-    try {
-      if (fs.existsSync(lockPath) || fs.lstatSync(lockPath).isSymbolicLink()) {
-        fs.unlinkSync(lockPath);
-      }
-    } catch (e) {}
-  }
+  cleanStaleProfileLocks(profileDir);
 
   const fp = p.fingerprint || generateFingerprint(p.os || 'windows', id, getEngineMajorVersion());
 
@@ -897,112 +577,65 @@ async function startProfileProcess(id, customUrls = null) {
     }
   }
 
-  const isMobile = (p.os === 'android' || p.os === 'ios' || fp.client_hints?.mobile === true);
-
-  const args = [
-    `--user-data-dir=${profileDir}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--password-store=basic",
-    `--window-size=${fp.screen?.width || 1920},${fp.screen?.height || 1080}`,
-    `--user-agent=${fp.user_agent || ''}`,
-    `--fingerprint-platform=${fp.platform || 'Win32'}`,
-    `--fingerprint-concurrency=${fp.hardware?.concurrency || 8}`,
-    `--fingerprint-memory=${fp.hardware?.device_memory ?? approxDeviceMemory(fp.hardware?.memory || 16, p.os === 'android' || p.os === 'ios')}`,
-    `--fingerprint-webgl-vendor=${fp.webgl?.unmasked_vendor || ''}`,
-    `--fingerprint-webgl-renderer=${fp.webgl?.unmasked_renderer || ''}`,
-    `--fingerprint-canvas-seed=${fp.canvas_noise ? (fp.canvas_seed || 0.002) : 0.0}`,
-    `--fingerprint-audio-seed=${fp.audio_noise ? (fp.audio_seed || 0.0003) : 0.0}`,
-    `--fingerprint-screen-width=${fp.screen?.width || 1920}`,
-    `--fingerprint-screen-height=${fp.screen?.height || 1080}`,
-    // Полный WebGL-пресет (параметры/расширения/precision) — C++ патч читает base64url JSON
-    ...(() => {
-      try {
-        if (!fp.webgl?.preset) return [];
-        const presetPath = path.join(__dirname, 'data', 'webgl_presets', `${fp.webgl.preset}.json`);
-        if (!fs.existsSync(presetPath)) return [];
-        const minified = JSON.stringify(JSON.parse(fs.readFileSync(presetPath, 'utf8')));
-        const b64 = Buffer.from(minified, 'utf8').toString('base64url');
-        return b64.length < 100000 ? [`--fingerprint-webgl-preset-b64=${b64}`] : [];
-      } catch (e) { return []; }
-    })()
-    // NOTE: --fingerprint-client-hints-* flags are NOT supported by the current
-    // Chromium patch (only the 9 flags above are implemented). Client Hints
-    // spoofing requires extending the patch to handle Sec-CH-UA headers.
-  ];
-
-  if (isMobile) {
-    args.push('--touch-events=enabled');
-    args.push('--enable-viewport');
-    args.push('--use-mobile-user-agent');
-    if (fp.screen?.pixel_ratio) {
-      args.push(`--force-device-scale-factor=${fp.screen.pixel_ratio}`);
-    }
-  }
-
-  // Privacy and Anti-Leak Flags
-  args.push('--disable-background-networking');
-  args.push('--disable-sync');
-  args.push('--disable-component-update');
-  args.push('--disable-domain-reliability');
-  args.push('--no-pings');
-  args.push('--disable-features=DnsOverHttps,AsyncDns');
-  args.push('--disable-breakpad');
-  args.push('--disable-client-side-phishing-detection');
-  args.push('--no-report-upload');
-
-  // Locale
-  const locale = fp.locale || 'en-US';
-  args.push(`--lang=${locale}`);
-
-  // WebRTC leak prevention (always block non-proxied UDP leaks)
-  const webrtcMode = fp.webrtc_mode || 'proxy_only';
-  if (webrtcMode === 'disabled') {
-    args.push('--disable-webrtc');
-  } else {
-    args.push('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
-    args.push('--webrtc-ip-handling-policy=disable_non_proxied_udp');
-  }
-
-  // Always attach helper extension (media devices spoofing + proxy auth)
-  const proxyUser = (p.proxy && p.proxy.enabled) ? p.proxy.user : null;
-  const proxyPass = (p.proxy && p.proxy.enabled) ? p.proxy.pass : null;
-  const helperExt = ensureProfileHelperExtension(profileDir, proxyUser, proxyPass, p.os || 'windows', id, fp.speech_voices || []);
-  if (helperExt) extPaths.push(helperExt);
-
   // Proxy & Authenticated Proxy Support
-  if (RUNNING_BRIDGES.has(id)) {
+  if (trackBridge && RUNNING_BRIDGES.has(id)) {
     try { RUNNING_BRIDGES.get(id).close(); } catch (e) {}
     RUNNING_BRIDGES.delete(id);
   }
 
+  let proxyServerUrl = null;
+  let bridgeServer = null;
   if (p.proxy && p.proxy.enabled && p.proxy.host && p.proxy.port) {
-    if (p.proxy.protocol === 'socks5' && p.proxy.user && p.proxy.pass) {
-      const bridge = await createSocks5Bridge(p.proxy.host, parseInt(p.proxy.port, 10), p.proxy.user, p.proxy.pass);
-      RUNNING_BRIDGES.set(id, bridge.server);
-      args.push(`--proxy-server=http://127.0.0.1:${bridge.port}`);
-      args.push('--proxy-bypass-list=<-loopback>');
+    const proto = String(p.proxy.protocol || 'socks5').toLowerCase();
+    const hasProxyUser = p.proxy.user != null && String(p.proxy.user) !== '';
+    const proxyUserStr = hasProxyUser ? String(p.proxy.user) : '';
+    const proxyPassStr = p.proxy.pass != null ? String(p.proxy.pass) : '';
+    if (proto === 'socks5' && hasProxyUser) {
+      const bridge = await createSocks5Bridge(p.proxy.host, parseInt(p.proxy.port, 10), proxyUserStr, proxyPassStr);
+      bridgeServer = bridge;
+      if (trackBridge) RUNNING_BRIDGES.set(id, bridge);
+      proxyServerUrl = `http://127.0.0.1:${bridge.port}`;
+    } else if ((proto === 'http' || proto === 'https') && hasProxyUser) {
+      const bridge = await createHttpAuthBridge(p.proxy.host, parseInt(p.proxy.port, 10), proxyUserStr, proxyPassStr, { protocol: proto });
+      bridgeServer = bridge;
+      if (trackBridge) RUNNING_BRIDGES.set(id, bridge);
+      proxyServerUrl = `http://127.0.0.1:${bridge.port}`;
     } else {
-      const proto = p.proxy.protocol || 'socks5';
-      args.push(`--proxy-server=${proto}://${p.proxy.host}:${p.proxy.port}`);
-      args.push('--proxy-bypass-list=<-loopback>');
+      proxyServerUrl = `${proto}://${p.proxy.host}:${p.proxy.port}`;
     }
   }
 
-  // Extensions (including profile helper extension)
-  if (extPaths.length > 0) {
-    args.push(`--load-extension=${extPaths.join(',')}`);
-    args.push('--disable-features=ExtensionManifestV2DeprecationWarning');
-  }
+  // Always attach helper extension (media devices spoofing + speech voices + WebRTC disable).
+  // When local bridge handles proxy auth, do not expose proxy credentials via webRequest.
+  const helperProxyUser = (!bridgeServer && p.proxy && p.proxy.enabled && p.proxy.user != null && String(p.proxy.user) !== '')
+    ? String(p.proxy.user)
+    : null;
+  const helperProxyPass = helperProxyUser !== null
+    ? (p.proxy.pass != null ? String(p.proxy.pass) : '')
+    : null;
+  const helperExt = ensureProfileHelperExtension(
+    profileDir,
+    helperProxyUser,
+    helperProxyPass,
+    p.os || 'windows',
+    id,
+    fp.speech_voices || [],
+    fp.webrtc_mode || 'proxy_only'
+  );
+  if (helperExt) extPaths.push(helperExt);
 
-  // Start URL
   const settings = readJson(SETTINGS_FILE, {});
-  const profileUrls = (customUrls && customUrls.length > 0)
-    ? customUrls
-    : ((p.start_urls && p.start_urls.length > 0) ? p.start_urls : [fp.start_url || settings.default_url || 'https://google.com']);
-  for (const u of profileUrls) {
-    if (u && u.trim()) args.push(u.trim());
-  }
+  const args = buildChromeArgs({
+    profile: p,
+    profileDir,
+    fp,
+    extPaths,
+    customUrls,
+    settings,
+    proxyServerUrl,
+    webglPresetsDir: path.join(__dirname, 'data', 'webgl_presets'),
+    includeUrls
+  });
 
   const spawnEnv = { ...process.env };
   let effectiveTz = (fp.timezone && fp.timezone !== 'auto') ? fp.timezone : null;
@@ -1016,7 +649,7 @@ async function startProfileProcess(id, customUrls = null) {
         p.proxy.timezone = geo.timezone;
         p.proxy.country = geo.country;
         p.proxy.city = geo.city;
-        writeJson(PROFILES_FILE, profiles);
+        if (profiles) writeJson(PROFILES_FILE, profiles);
       }
     }
   }
@@ -1025,91 +658,97 @@ async function startProfileProcess(id, customUrls = null) {
   }
 
   // Isolated Fonts: Load application-packaged fonts without installing in host system
-  // Prevents leaking host Linux distribution fonts (Ubuntu, DejaVu, Liberation) when spoofing Windows/macOS
-  const appFontsDir = path.join(__dirname, 'fonts');
-  if (fs.existsSync(appFontsDir)) {
-    const fontsConfPath = path.join(profileDir, 'fonts.conf');
-    const fontsCacheDir = path.join(profileDir, 'fontconfig');
-    const isHostLinuxProfile = (p.os === 'linux');
+  setupProfileFontConfig(profileDir, path.join(__dirname, 'fonts'), p.os || 'windows', spawnEnv);
 
-    let fontsXml;
-    if (isHostLinuxProfile) {
-      fontsXml = `<?xml version="1.0"?>
-<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
-<fontconfig>
-  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>
-  <dir>${appFontsDir}</dir>
-  <cachedir>${fontsCacheDir}</cachedir>
-</fontconfig>`;
-    } else {
-      // Sandboxed Windows/macOS profile: strictly isolated, zero host font leaks
-      fontsXml = `<?xml version="1.0"?>
-<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
-<fontconfig>
-  <dir>${appFontsDir}</dir>
-  <cachedir>${fontsCacheDir}</cachedir>
-  <config>
-    <rescan>
-      <int>30</int>
-    </rescan>
-  </config>
-  <alias>
-    <family>sans-serif</family>
-    <prefer><family>Arial</family></prefer>
-  </alias>
-  <alias>
-    <family>serif</family>
-    <prefer><family>Times New Roman</family></prefer>
-  </alias>
-  <alias>
-    <family>monospace</family>
-    <prefer><family>Courier New</family></prefer>
-  </alias>
-  <alias>
-    <family>system-ui</family>
-    <prefer><family>Arial</family></prefer>
-  </alias>
-  <selectfont>
-    <rejectfont>
-      <glob>/usr/share/fonts/*</glob>
-    </rejectfont>
-    <rejectfont>
-      <glob>/usr/local/share/fonts/*</glob>
-    </rejectfont>
-    <rejectfont>
-      <glob>~/.local/share/fonts/*</glob>
-    </rejectfont>
-  </selectfont>
-</fontconfig>`;
-    }
+  return { profileDir, fp, args, spawnEnv, bridgeServer, settings };
+}
 
-    fs.writeFileSync(fontsConfPath, fontsXml, 'utf-8');
-    spawnEnv.FONTCONFIG_FILE = fontsConfPath;
+async function startProfileProcess(id, customUrls = null) {
+  if (isProfileWarmingUp(id)) {
+    throw new Error(i18nMain.t('err.warmupRunning'));
   }
 
-  const child = spawn(CHROME_BIN, args, {
-    detached: true,
-    stdio: 'ignore',
-    env: spawnEnv
-  });
+  const profiles = readJson(PROFILES_FILE, []);
+  const p = profiles.find(x => x.id === id);
+  if (!p) throw new Error(i18nMain.t('err.profileNotFound'));
 
-  child.unref();
-  RUNNING_PROCESSES.set(id, child);
-  START_TIMES.set(id, Date.now());
+  const chromeInfo = getChromeBinary();
+  if (!chromeInfo.exists) {
+    const binName = process.platform === 'win32' ? 'chrome.exe' : 'chrome';
+    throw new Error(i18nMain.t('err.chromeNotFound', { binName }));
+  }
+  const CHROME_BIN = chromeInfo.path;
 
-  child.on('exit', () => {
-    RUNNING_PROCESSES.delete(id);
-    START_TIMES.delete(id);
-    if (RUNNING_BRIDGES.has(id)) {
-      try { RUNNING_BRIDGES.get(id).close(); } catch (e) {}
-      RUNNING_BRIDGES.delete(id);
+  const profileDir = path.join(PROFILES_DATA_DIR, `profile_${id}`);
+  if (!fs.existsSync(profileDir)) fs.mkdirSync(profileDir, { recursive: true });
+
+  const isAlreadyRunning = isProfileProcessRunning(id);
+
+  if (isAlreadyRunning && (!customUrls || customUrls.length === 0)) {
+    return { status: 'already_running', pid: RUNNING_PROCESSES.get(id).pid };
+  }
+
+  if (isAlreadyRunning && customUrls && customUrls.length > 0) {
+    const validCustomUrls = customUrls
+      .map(u => (typeof u === 'string' ? u.trim() : ''))
+      .filter(u => validateHttpUrl(u).valid);
+    if (validCustomUrls.length === 0) {
+      return { status: 'already_running', pid: RUNNING_PROCESSES.get(id).pid };
     }
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('profile-stopped', id);
-    }
-  });
+    const forwardProc = spawn(CHROME_BIN, [`--user-data-dir=${profileDir}`, '--', ...validCustomUrls], {
+      detached: true,
+      stdio: 'ignore'
+    });
+    forwardProc.unref();
+    return { status: 'urls_opened', pid: RUNNING_PROCESSES.get(id).pid };
+  }
 
-  return { status: 'started', pid: child.pid };
+  if (STARTING_PROFILES.has(id)) {
+    return { status: 'starting' };
+  }
+
+  STARTING_PROFILES.add(id);
+  try {
+    const { args, spawnEnv } = await prepareProfileLaunchContext(p, {
+      id,
+      profiles,
+      customUrls,
+      includeUrls: true,
+      trackBridge: true
+    });
+
+    const child = spawn(CHROME_BIN, args, {
+      detached: true,
+      stdio: 'ignore',
+      env: spawnEnv
+    });
+
+    child.unref();
+    RUNNING_PROCESSES.set(id, child);
+    START_TIMES.set(id, Date.now());
+
+    child.on('exit', () => {
+      RUNNING_PROCESSES.delete(id);
+      START_TIMES.delete(id);
+      if (RUNNING_BRIDGES.has(id)) {
+        try { RUNNING_BRIDGES.get(id).close(); } catch (e) {}
+        RUNNING_BRIDGES.delete(id);
+      }
+      try {
+        const latestSettings = readJson(SETTINGS_FILE, {});
+        if (latestSettings.clear_cache_on_exit) {
+          clearProfileCaches(profileDir);
+        }
+      } catch (e) {}
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('profile-stopped', id);
+      }
+    });
+
+    return { status: 'started', pid: child.pid };
+  } finally {
+    STARTING_PROFILES.delete(id);
+  }
 }
 
 async function stopProfileProcess(id) {
@@ -1117,22 +756,19 @@ async function stopProfileProcess(id) {
     try { RUNNING_BRIDGES.get(id).close(); } catch (e) {}
     RUNNING_BRIDGES.delete(id);
   }
-  if (RUNNING_PROCESSES.has(id)) {
-    const proc = RUNNING_PROCESSES.get(id);
-    try {
-      if (proc && proc.pid) {
-        try { process.kill(-proc.pid, 'SIGKILL'); } catch (e) {
-          try { proc.kill('SIGKILL'); } catch (e2) {}
-        }
-      }
-    } catch (e) {}
-    RUNNING_PROCESSES.delete(id);
-    START_TIMES.delete(id);
-  }
-  try {
-    const { execFileSync } = require('child_process');
-    execFileSync('pkill', ['-9', '-f', `profile_${id}`], { stdio: 'ignore' });
-  } catch (e) {}
+  const profileDir = path.join(PROFILES_DATA_DIR, `profile_${id}`);
+  const proc = RUNNING_PROCESSES.get(id);
+  RUNNING_PROCESSES.delete(id);
+  START_TIMES.delete(id);
+
+  await gracefulTerminateProcess(proc, {
+    profileId: id,
+    profileDir,
+    graceMs: 3000,
+    gracefulSignal: process.platform === 'win32' ? 'SIGTERM' : 'SIGINT',
+    targetProcessGroup: false
+  });
+
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('profile-stopped', id);
   }
@@ -1172,6 +808,7 @@ ipcMain.handle('save-proxy', async (event, proxyData) => {
     port: proxyData.port,
     user: proxyData.user || '',
     pass: proxyData.pass || '',
+    change_ip_url: proxyData.change_ip_url || '',
     ping: null,
     status: 'unchecked',
     createdAt: Date.now()
@@ -1282,7 +919,19 @@ ipcMain.handle('test-proxy', async (event, proxy) => {
 // IPC HANDLERS: EXTENSIONS
 // ==========================================
 ipcMain.handle('get-extensions', async () => {
-  const installed = readJson(EXTENSIONS_FILE, []);
+  const installed = readJson(EXTENSIONS_FILE, []).map(ext => {
+    const popular = POPULAR_EXTENSIONS.find(p => p.id === ext.id);
+    if (popular) {
+      return { ...ext, description: popular.description };
+    }
+    if (ext.description === 'Пользовательское расширение' || ext.description === 'Custom extension') {
+      return { ...ext, description: i18nMain.t('ext.customExtension') };
+    }
+    if (ext.description === 'Распакованное локальное расширение' || ext.description === 'Unpacked local extension') {
+      return { ...ext, description: i18nMain.t('ext.unpackedExtension') };
+    }
+    return ext;
+  });
   return {
     installed,
     catalog: POPULAR_EXTENSIONS
@@ -1325,7 +974,18 @@ ipcMain.handle('install-extension', async (event, rawExtId) => {
             writeJson(EXTENSIONS_FILE, installed);
             return resolve({ success: true, extension: extRecord });
           } else {
-            return resolve({ success: false, error: res.error || i18nMain.t('err.extInstall') });
+            const errMap = {
+              not_found: () => i18nMain.t('ext.err.notFound'),
+              http_error: (r) => i18nMain.t('ext.err.httpError', { status: r.status || '', reason: r.reason || '' }),
+              network_error: (r) => i18nMain.t('ext.err.networkError', { detail: r.detail || '' }),
+              mv2_deprecated: () => i18nMain.t('ext.err.mv2Deprecated'),
+              invalid_crx: () => i18nMain.t('ext.err.invalidCrx'),
+              extract_error: (r) => i18nMain.t('ext.err.extractError', { detail: r.detail || '' })
+            };
+            const localizedErr = (res.error_code && errMap[res.error_code])
+              ? errMap[res.error_code](res)
+              : (res.error || i18nMain.t('err.extInstall'));
+            return resolve({ success: false, error: localizedErr });
           }
         } catch (e) {
           // stdout wasn't json
@@ -1401,7 +1061,7 @@ ipcMain.handle('get-fp-dictionaries', async () => {
   // и syncDropdownsToFp при сохранении сбросит поле в первый пункт списка.
   const kitDicts = getKitDictionaries();
   const mergedGpus = {};
-  for (const os of ['windows', 'macos', 'linux']) {
+  for (const os of ['windows', 'macos', 'linux', 'android', 'ios']) {
     const seen = new Set();
     const list = [];
     for (const g of [...(kitDicts.GPU_PROFILES[os] || []), ...(GPU_PROFILES[os] || [])]) {
@@ -1662,8 +1322,35 @@ ipcMain.handle('bulk-delete-profiles', async (event, ids) => {
 // ==========================================
 // IPC HANDLERS: COOKIES
 // ==========================================
+function resolveProfileCookieDbPath(profileId, forWrite = false) {
+  const defaultDir = path.join(PROFILES_DATA_DIR, 'profile_' + profileId, 'Default');
+  const flatPath = path.join(defaultDir, 'Cookies');
+  const networkPath = path.join(defaultDir, 'Network', 'Cookies');
+  if (forWrite) {
+    if (fs.existsSync(networkPath)) return networkPath;
+    if (fs.existsSync(flatPath)) return flatPath;
+    return process.platform === 'win32' ? networkPath : flatPath;
+  }
+  const hasNet = fs.existsSync(networkPath);
+  const hasFlat = fs.existsSync(flatPath);
+  if (hasNet && hasFlat) {
+    try {
+      return fs.statSync(networkPath).mtimeMs >= fs.statSync(flatPath).mtimeMs ? networkPath : flatPath;
+    } catch (e) {}
+  }
+  if (hasNet) return networkPath;
+  if (hasFlat) return flatPath;
+  return process.platform === 'win32' ? networkPath : flatPath;
+}
+
 ipcMain.handle('import-cookies', async (event, profileId, cookiesJson) => {
-  const dbPath = path.join(PROFILES_DATA_DIR, 'profile_' + profileId, 'Default', 'Network', 'Cookies');
+  if (isProfileProcessRunning(profileId) || STARTING_PROFILES.has(profileId)) {
+    return { success: false, error: i18nMain.t('err.profileRunningBeforeImportCookies') };
+  }
+  if (isProfileWarmingUp(profileId)) {
+    return { success: false, error: i18nMain.t('err.warmupRunning') };
+  }
+  const dbPath = resolveProfileCookieDbPath(profileId, true);
   const scriptPath = getPythonScriptPath('cookie_manager.py');
 
   return new Promise((resolve) => {
@@ -1685,7 +1372,7 @@ ipcMain.handle('import-cookies', async (event, profileId, cookiesJson) => {
 });
 
 ipcMain.handle('export-cookies', async (event, profileId) => {
-  const dbPath = path.join(PROFILES_DATA_DIR, 'profile_' + profileId, 'Default', 'Network', 'Cookies');
+  const dbPath = resolveProfileCookieDbPath(profileId, false);
   const scriptPath = getPythonScriptPath('cookie_manager.py');
 
   return new Promise((resolve) => {
@@ -1714,11 +1401,18 @@ ipcMain.handle('rotate-proxy-ip', async (event, proxyId) => {
     return { success: false, error: i18nMain.t('proxy.rotateUrlNotSet') };
   }
 
-  const https = require(px.change_ip_url.startsWith('https') ? 'https' : 'http');
+  const check = validateHttpUrl(px.change_ip_url);
+  if (!check.valid) {
+    return { success: false, error: check.error };
+  }
+
+  const transport = check.parsed.protocol === 'https:' ? https : http;
   return new Promise((resolve) => {
-    const req = https.get(px.change_ip_url, { timeout: 8000 }, (res) => {
+    const req = transport.get(check.url, { timeout: 8000 }, (res) => {
       let data = '';
-      res.on('data', d => data += d.toString());
+      res.on('data', d => {
+        if (data.length < 4096) data += d.toString();
+      });
       res.on('end', () => {
         resolve({ success: true, response: data.trim().slice(0, 150) });
       });
@@ -1799,7 +1493,7 @@ ipcMain.handle('export-profile-package', async (event, profileId) => {
   if (!filePath) return { canceled: true };
 
   // Read cookies if exist
-  const dbPath = path.join(PROFILES_DATA_DIR, `profile_${profileId}`, 'Default', 'Network', 'Cookies');
+  const dbPath = resolveProfileCookieDbPath(profileId, false);
   let cookies = [];
   if (fs.existsSync(dbPath)) {
     try {
@@ -1850,7 +1544,7 @@ ipcMain.handle('import-profile-package', async (event) => {
 
   // Restore cookies if present
   if (pkg.cookies && pkg.cookies.length > 0) {
-    const dbPath = path.join(PROFILES_DATA_DIR, `profile_${newId}`, 'Default', 'Network', 'Cookies');
+    const dbPath = resolveProfileCookieDbPath(newId, true);
     try {
       const scriptPath = getPythonScriptPath('cookie_manager.py');
       const { spawnSync } = require('child_process');
@@ -1867,65 +1561,136 @@ ipcMain.handle('import-profile-package', async (event) => {
 // IPC HANDLERS: COOKIE ROBOT WARM-UP (FEATURE 3)
 // ==========================================
 ipcMain.handle('warmup-profile', async (event, profileId, customUrls) => {
+  if (isProfileProcessRunning(profileId) || STARTING_PROFILES.has(profileId)) {
+    return { success: false, error: i18nMain.t('err.profileRunningBeforeWarmup') };
+  }
+  if (isProfileWarmingUp(profileId)) {
+    return { success: false, error: i18nMain.t('err.warmupAlreadyRunning') };
+  }
+
+  let validCustomUrls = null;
+  if (Array.isArray(customUrls) && customUrls.length > 0) {
+    validCustomUrls = customUrls
+      .map(u => (typeof u === 'string' ? u.trim() : ''))
+      .filter(u => validateHttpUrl(u).valid);
+    if (validCustomUrls.length === 0) {
+      return { success: false, error: i18nMain.t('err.noValidUrls') };
+    }
+  }
+
   const profiles = readJson(PROFILES_FILE, []);
   const p = profiles.find(x => x.id === profileId);
   if (!p) throw new Error(i18nMain.t('err.profileNotFound'));
 
   const chromeInfo = getChromeBinary();
+  if (!chromeInfo.exists) {
+    const binName = process.platform === 'win32' ? 'chrome.exe' : 'chrome';
+    throw new Error(i18nMain.t('err.chromeNotFound', { binName }));
+  }
   const CHROME_BIN = chromeInfo.path;
-  const profileDir = path.join(PROFILES_DATA_DIR, `profile_${profileId}`);
   const scriptPath = getPythonScriptPath('warmup_robot.py');
 
-  let proxyArg = 'none';
-  if (p.proxy && p.proxy.enabled && p.proxy.host && p.proxy.port) {
-    proxyArg = `${p.proxy.protocol || 'socks5'}://${p.proxy.host}:${p.proxy.port}`;
-  }
+  WARMUP_ACTIVE.add(profileId);
+  let bridgeServer = null;
+  let py = null;
 
-  return new Promise((resolve) => {
-    const py = spawn(getPythonCommand(), [scriptPath, CHROME_BIN, profileDir, proxyArg]);
-    let stdout = '', stderr = '';
-    py.stdout.on('data', d => {
-      const text = d.toString();
-      stdout += text;
-      const lines = text.split('\n');
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed.startsWith('{"type": "progress"') || trimmed.startsWith('{"type":"progress"')) {
-          try {
-            const data = JSON.parse(trimmed);
-            event.sender.send('warmup-progress', data);
-          } catch (e) {}
-        }
-      }
+  try {
+    const ctx = await prepareProfileLaunchContext(p, {
+      id: profileId,
+      profiles,
+      includeUrls: false,
+      trackBridge: false
     });
-    py.stderr.on('data', d => stderr += d.toString());
-    py.on('close', code => {
-      try {
-        const lines = stdout.trim().split('\n');
-        let res = null;
-        for (let i = lines.length - 1; i >= 0; i--) {
-          try {
-            const parsed = JSON.parse(lines[i]);
-            if (parsed.success !== undefined) {
-              res = parsed;
-              break;
-            }
-          } catch (e) {}
+    const { profileDir, args, spawnEnv } = ctx;
+    bridgeServer = ctx.bridgeServer;
+
+    const proxyFlag = args.find(a => a.startsWith('--proxy-server='));
+    const proxyArg = proxyFlag ? proxyFlag.slice('--proxy-server='.length) : 'none';
+    const warmupEnv = {
+      ...spawnEnv,
+      HYPERION_WARMUP_ARGS_JSON: JSON.stringify(args)
+    };
+
+    return await new Promise((resolve) => {
+      let finished = false;
+      const closeBridge = () => {
+        if (bridgeServer) {
+          try { bridgeServer.close(); } catch (e) {}
+          bridgeServer = null;
         }
-        if (res) {
-          resolve(res);
-        } else {
-          resolve({ success: false, error: stderr || stdout || 'Unknown error' });
+      };
+      const cleanupWarmup = () => {
+        WARMUP_PROCESSES.delete(profileId);
+        WARMUP_ACTIVE.delete(profileId);
+        closeBridge();
+      };
+
+      py = spawn(getPythonCommand(), [scriptPath, CHROME_BIN, profileDir, proxyArg], {
+        env: warmupEnv,
+        detached: process.platform !== 'win32'
+      });
+      WARMUP_PROCESSES.set(profileId, py);
+      let stdout = '', stderr = '';
+
+      py.stdout.on('data', d => {
+        const text = d.toString();
+        stdout += text;
+        const lines = text.split('\n');
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed.startsWith('{"type": "progress"') || trimmed.startsWith('{"type":"progress"')) {
+            try {
+              const data = JSON.parse(trimmed);
+              event.sender.send('warmup-progress', data);
+            } catch (e) {}
+          }
         }
-      } catch (e) {
-        resolve({ success: false, error: stderr || stdout || e.message });
+      });
+      py.stderr.on('data', d => stderr += d.toString());
+      py.on('error', (err) => {
+        if (finished) return;
+        finished = true;
+        cleanupWarmup();
+        resolve({ success: false, error: err.message });
+      });
+      py.on('close', () => {
+        if (finished) return;
+        finished = true;
+        cleanupWarmup();
+        try {
+          const lines = stdout.trim().split('\n');
+          let res = null;
+          for (let i = lines.length - 1; i >= 0; i--) {
+            try {
+              const parsed = JSON.parse(lines[i]);
+              if (parsed.success !== undefined) {
+                res = parsed;
+                break;
+              }
+            } catch (e) {}
+          }
+          if (res) {
+            resolve(res);
+          } else {
+            resolve({ success: false, error: stderr || stdout || i18nMain.t('err.unknownError') });
+          }
+        } catch (e) {
+          resolve({ success: false, error: stderr || stdout || e.message });
+        }
+      });
+      if (validCustomUrls && validCustomUrls.length > 0) {
+        py.stdin.write(validCustomUrls.join('\n') + '\n');
       }
+      py.stdin.end();
     });
-    if (customUrls && customUrls.length > 0) {
-      py.stdin.write(customUrls.join('\n') + '\n');
+  } catch (err) {
+    WARMUP_PROCESSES.delete(profileId);
+    WARMUP_ACTIVE.delete(profileId);
+    if (bridgeServer) {
+      try { bridgeServer.close(); } catch (e) {}
     }
-    py.stdin.end();
-  });
+    throw err;
+  }
 });
 
 // ==========================================
@@ -1979,27 +1744,7 @@ ipcMain.handle('clear-cache', async () => {
         } catch (e) {}
       }
 
-      // Clean comprehensive caches in active profile
-      const cacheSubdirs = [
-        path.join(fullDir, 'Default', 'Cache'),
-        path.join(fullDir, 'Default', 'Code Cache'),
-        path.join(fullDir, 'Default', 'GPUCache'),
-        path.join(fullDir, 'Default', 'DawnGraphiteCache'),
-        path.join(fullDir, 'Default', 'DawnWebGPUCache'),
-        path.join(fullDir, 'Default', 'Service Worker', 'CacheStorage'),
-        path.join(fullDir, 'ShaderCache')
-      ];
-
-      let anyCleared = false;
-      for (const cDir of cacheSubdirs) {
-        if (fs.existsSync(cDir)) {
-          try {
-            fs.rmSync(cDir, { recursive: true, force: true, maxRetries: 3 });
-            anyCleared = true;
-          } catch (e) {}
-        }
-      }
-      if (anyCleared) cleared++;
+      if (clearProfileCaches(fullDir)) cleared++;
     }
   }
   return { success: true, clearedProfiles: cleared };
@@ -2038,7 +1783,7 @@ ipcMain.handle('import-backup', async () => {
   });
 
   if (canceled || !filePaths || filePaths.length === 0) {
-    return { success: false, error: 'Отменено' };
+    return { success: false, canceled: true };
   }
 
   try {
@@ -2106,88 +1851,104 @@ ipcMain.handle('get-system-status', async () => {
 });
 
 
-app.on('before-quit', () => {
-  for (const [id, proc] of RUNNING_PROCESSES.entries()) {
-    try {
-      if (proc && proc.pid) {
-        try { process.kill(-proc.pid, 'SIGKILL'); } catch (e) {
-          try { proc.kill('SIGKILL'); } catch (e2) {}
-        }
-      }
-    } catch (e) {}
+let IS_QUITTING_AFTER_CLEANUP = false;
+
+app.on('before-quit', async (event) => {
+  if (IS_QUITTING_AFTER_CLEANUP || (RUNNING_PROCESSES.size === 0 && WARMUP_PROCESSES.size === 0)) {
+    for (const bridge of RUNNING_BRIDGES.values()) {
+      try { bridge.close(); } catch (e) {}
+    }
+    RUNNING_BRIDGES.clear();
+    return;
   }
-  RUNNING_PROCESSES.clear();
+  event.preventDefault();
+  IS_QUITTING_AFTER_CLEANUP = true;
+  try {
+    const ids = Array.from(RUNNING_PROCESSES.keys());
+    const warmupEntries = Array.from(WARMUP_PROCESSES.entries());
+    WARMUP_PROCESSES.clear();
+    WARMUP_ACTIVE.clear();
+    await Promise.all([
+      ...ids.map(id => stopProfileProcess(id)),
+      ...warmupEntries.map(([id, wp]) => gracefulTerminateProcess(wp, {
+        profileId: id,
+        profileDir: path.join(PROFILES_DATA_DIR, `profile_${id}`),
+        graceMs: 2000
+      }))
+    ]);
+  } catch (e) {}
+  app.quit();
 });
 
 // ==========================================
 // IPC HANDLERS: UPDATES & UPSTREAM CI/CD
 // ==========================================
+let LAST_UPDATE_INFO = null;
+let PENDING_UPDATE_FILE = null;
+
 ipcMain.handle('check-for-updates', async (event, customRepo) => {
   try {
     const res = await updater.checkForUpdates(customRepo);
+    LAST_UPDATE_INFO = res;
     return { success: true, data: res };
   } catch (e) {
     return { success: false, error: e.message };
   }
-});
-
-ipcMain.handle('get-system-versions', async () => {
-  try {
-    const res = await updater.getInstalledVersions();
-    return { success: true, data: res };
-  } catch (e) {
-    return { success: false, error: e.message };
-  }
-});
-
-ipcMain.handle('save-github-repo', async (event, repo) => {
-  try {
-    const settings = readJson(SETTINGS_FILE, {});
-    settings.github_repo = (repo || '').trim();
-    writeJson(SETTINGS_FILE, settings);
-    return { success: true, repo: settings.github_repo };
-  } catch (e) {
-    return { success: false, error: e.message };
-  }
-});
-
-ipcMain.handle('get-github-repo', async () => {
-  const settings = readJson(SETTINGS_FILE, {});
-  return settings.github_repo || '';
 });
 
 ipcMain.handle('get-app-version', async () => {
   return updater.getAppVersion();
 });
 
-let PENDING_UPDATE_FILE = null;
-
 ipcMain.handle('download-app-update', async (event, downloadUrl) => {
   if (!downloadUrl) throw new Error(i18nMain.t('update.noDownloadUrl'));
+  if (!updater.isAllowedUpdateUrl(downloadUrl)) {
+    throw new Error(i18nMain.t('update.untrustedUrl'));
+  }
+  if (!LAST_UPDATE_INFO || !LAST_UPDATE_INFO.downloadUrl || downloadUrl !== LAST_UPDATE_INFO.downloadUrl) {
+    throw new Error(i18nMain.t('update.urlMismatch'));
+  }
 
   const isWin = process.platform === 'win32';
   const ext = isWin ? '.exe' : '.AppImage';
   const targetFile = path.join(os.tmpdir(), `hyperion-update-${Date.now()}${ext}`);
 
   return new Promise((resolve, reject) => {
-    const file = fs.createWriteStream(targetFile);
+    let file = fs.createWriteStream(targetFile);
+    let settled = false;
 
-    const makeRequest = (targetUrl) => {
+    const cleanupAndReject = (err) => {
+      if (settled) return;
+      settled = true;
+      try { file.close(); } catch (e) {}
+      try { if (fs.existsSync(targetFile)) fs.unlinkSync(targetFile); } catch (e) {}
+      reject(err);
+    };
+
+    file.on('error', cleanupAndReject);
+
+    const makeRequest = (targetUrl, redirectsLeft = 5) => {
+      if (!updater.isAllowedUpdateUrl(targetUrl)) {
+        return cleanupAndReject(new Error(i18nMain.t('update.untrustedRedirect')));
+      }
       const parsed = new URL(targetUrl);
-      const protocol = parsed.protocol === 'https:' ? https : http;
 
-      const req = protocol.get({
+      const req = https.get({
         hostname: parsed.hostname,
         path: parsed.pathname + parsed.search,
         headers: { 'User-Agent': 'Hyperion-InApp-Updater/1.0' }
       }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          return makeRequest(res.headers.location);
+          res.resume();
+          if (redirectsLeft <= 0) {
+            return cleanupAndReject(new Error(i18nMain.t('update.tooManyRedirects')));
+          }
+          const nextUrl = new URL(res.headers.location, targetUrl).toString();
+          return makeRequest(nextUrl, redirectsLeft - 1);
         }
         if (res.statusCode !== 200) {
-          file.close();
-          if (fs.existsSync(targetFile)) fs.unlinkSync(targetFile);
-          return reject(new Error(i18nMain.t('update.downloadErrorHttp', { status: res.statusCode })));
+          res.resume();
+          return cleanupAndReject(new Error(i18nMain.t('update.downloadErrorHttp', { status: res.statusCode })));
         }
 
         const totalBytes = parseInt(res.headers['content-length'] || '0', 10);
@@ -2221,20 +1982,35 @@ ipcMain.handle('download-app-update', async (event, downloadUrl) => {
         });
 
         res.on('end', () => {
-          file.end(() => {
-            PENDING_UPDATE_FILE = targetFile;
-            if (!isWin) {
-              try { fs.chmodSync(targetFile, 0o755); } catch (e) {}
+          file.end(async () => {
+            if (settled) return;
+            try {
+              await updater.verifyDownloadedUpdate({
+                filePath: targetFile,
+                downloadUrl,
+                expectedDownloadUrl: LAST_UPDATE_INFO.downloadUrl,
+                checksumUrl: LAST_UPDATE_INFO.checksumUrl || null,
+                assetName: LAST_UPDATE_INFO.assetName || null
+              });
+
+              PENDING_UPDATE_FILE = targetFile;
+              if (!isWin) {
+                try { fs.chmodSync(targetFile, 0o755); } catch (e) {}
+              }
+              settled = true;
+              resolve({ success: true, filePath: targetFile });
+            } catch (err) {
+              cleanupAndReject(err);
             }
-            resolve({ success: true, filePath: targetFile });
           });
         });
+
+        res.on('error', cleanupAndReject);
       });
 
-      req.on('error', (err) => {
-        file.close();
-        if (fs.existsSync(targetFile)) fs.unlinkSync(targetFile);
-        reject(err);
+      req.on('error', cleanupAndReject);
+      req.setTimeout(30000, () => {
+        req.destroy(new Error(i18nMain.t('update.downloadTimeout')));
       });
     };
 
@@ -2303,31 +2079,48 @@ del "%~f0"
     if (currentAppImage && fs.existsSync(currentAppImage)) {
       const launcherSh = path.join(os.tmpdir(), `hyperion_updater_${Date.now()}.sh`);
       const shContent = `#!/bin/sh
-sleep 1
-cp -f "${PENDING_UPDATE_FILE}" "${currentAppImage}"
-chmod +x "${currentAppImage}"
-rm -f "${PENDING_UPDATE_FILE}"
-exec "${currentAppImage}" &
+APP_PID="$3"
+if [ -n "$APP_PID" ]; then
+  i=0
+  while kill -0 "$APP_PID" 2>/dev/null && [ "$i" -lt 10 ]; do
+    sleep 1
+    i=$((i + 1))
+  done
+else
+  sleep 1
+fi
+TMP_TARGET="\${2}.new.$$"
+if cp -f "$1" "$TMP_TARGET" && chmod +x "$TMP_TARGET" && mv -f "$TMP_TARGET" "$2"; then
+  rm -f "$1"
+  "$2" >/dev/null 2>&1 &
+else
+  rm -f "$TMP_TARGET"
+fi
 rm -f "$0"
 `;
       fs.writeFileSync(launcherSh, shContent, { mode: 0o755 });
-      const p = spawn('/bin/sh', [launcherSh], {
+      const p = spawn('/bin/sh', [launcherSh, PENDING_UPDATE_FILE, currentAppImage, String(process.pid)], {
         detached: true,
         stdio: 'ignore'
+      });
+      p.on('error', (err) => {
+        console.error('Failed to spawn Linux update script:', err);
       });
       p.unref();
       app.quit();
       return { success: true };
     } else {
-      // Direct binary execution
-      const p = spawn(PENDING_UPDATE_FILE, [], {
-        detached: true,
-        stdio: 'ignore'
-      });
-      p.unref();
-      app.quit();
-      return { success: true };
+      // Non-AppImage Linux install (.deb / .rpm / dev): never execute downloaded binary from /tmp
+      // (may be mounted noexec and would not upgrade the system package).
+      try {
+        shell.showItemInFolder(PENDING_UPDATE_FILE);
+      } catch (e) {}
+      if (LAST_UPDATE_INFO && LAST_UPDATE_INFO.htmlUrl && updater.isAllowedUpdateUrl(LAST_UPDATE_INFO.htmlUrl)) {
+        try { shell.openExternal(LAST_UPDATE_INFO.htmlUrl); } catch (e) {}
+      }
+      throw new Error(i18nMain.t('update.appImageOnly', { filePath: PENDING_UPDATE_FILE }));
     }
   }
 });
+
 

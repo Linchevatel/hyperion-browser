@@ -8,7 +8,12 @@
     "dist": "electron-builder -mwl --publish never",
     "dist:linux": "electron-builder --linux AppImage deb rpm --publish never",
     "dist:win": "electron-builder --win nsis portable --publish never",
-    "download:engine": "node scripts/download_engine.js"
+    "download:engine": "node scripts/download_engine.js",
+    "test": "node scripts/test_unit.js && node scripts/test_i18n.js && node scripts/lint_fingerprint.js 50",
+    "test:unit": "node scripts/test_unit.js",
+    "test:i18n": "node scripts/test_i18n.js",
+    "lint:fp": "node scripts/lint_fingerprint.js",
+    "test:webgl": "python3 -B scripts/convert_webgl_presets.py --validate-only"
   },
   "keywords": [
     "antidetect",
@@ -68,7 +73,10 @@
       "!run_full_antidetect_audit.js",
       "!test_buttons.js",
       "!verify_antidetect.js",
-      "!bundle/**"
+      "!bundle/**",
+      "!assets/demos/**",
+      "!assets/screenshots/**",
+      "!scripts/**"
     ],
     "extraResources": [
       {
