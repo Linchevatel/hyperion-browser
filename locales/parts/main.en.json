@@ -20,6 +20,7 @@
     "profileRunningBeforeImportCookies": "Profile is currently running. Stop it before importing cookies.",
     "warmupAlreadyRunning": "Cookie warm-up is already running for this profile.",
     "noValidUrls": "No valid http/https URLs provided",
+    "cookiesMustBeArray": "JSON must be an array of cookies",
     "unknownError": "Unknown error"
   },
   "proxy": {

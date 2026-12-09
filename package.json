@@ -63,11 +63,13 @@
       "createStartMenuShortcut": true,
       "installerIcon": "assets/icon.ico",
       "uninstallerIcon": "assets/icon.ico",
-      "installerHeaderIcon": "assets/icon.ico"
+      "installerHeaderIcon": "assets/icon.ico",
+      "include": "build/installer.nsh"
     },
     "files": [
       "**/*",
       "!dist/**",
+      "!build/**",
       "!*.png",
       "!*.jpg",
       "!run_full_antidetect_audit.js",
@@ -76,7 +78,8 @@
       "!bundle/**",
       "!assets/demos/**",
       "!assets/screenshots/**",
-      "!scripts/**"
+      "!scripts/**",
+      "!*.py"
     ],
     "extraResources": [
       {
@@ -87,10 +90,6 @@
         ]
       }
     ],
-    "executableName": "hyperion-browser",
-    "asarUnpack": [
-      "*.py",
-      "**/*.py"
-    ]
+    "executableName": "hyperion-browser"
   }
 }

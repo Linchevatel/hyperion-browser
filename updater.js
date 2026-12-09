@@ -165,9 +165,37 @@ function isNewerVersion(latest, current) {
   return false;
 }
 
+function selectUpdateAsset(assets, { isWin = process.platform === 'win32', isPortable = Boolean(process.env.PORTABLE_EXECUTABLE_FILE) } = {}) {
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+
+  if (isWin) {
+    const exeAssets = assets.filter(a => a && a.name && /\.exe$/i.test(a.name));
+    if (exeAssets.length === 0) return null;
+    if (isPortable) {
+      return (
+        exeAssets.find(a => /portable/i.test(a.name)) ||
+        exeAssets.find(a => !/setup/i.test(a.name)) ||
+        exeAssets[0]
+      );
+    }
+    return (
+      exeAssets.find(a => /setup/i.test(a.name)) ||
+      exeAssets.find(a => !/portable/i.test(a.name)) ||
+      exeAssets[0]
+    );
+  }
+
+  return assets.find(a => a && a.name && /\.AppImage$/i.test(a.name)) || null;
+}
+
 // Background update check
-async function checkForUpdates(customRepo = null) {
+async function checkForUpdates(customRepo = null, options = {}) {
   const currentVersion = getAppVersion();
+  const platform = options.platform || process.platform;
+  const isWin = platform === 'win32';
+  const isPortable = options.isPortable !== undefined
+    ? Boolean(options.isPortable)
+    : Boolean(process.env.PORTABLE_EXECUTABLE_FILE);
 
   let repo = customRepo;
   if (!repo && fs.existsSync(SETTINGS_FILE)) {
@@ -188,10 +216,12 @@ async function checkForUpdates(customRepo = null) {
   let assetName = null;
   let htmlUrl = null;
 
+  const fetchJsonFn = options.fetchJsonFn || fetchJson;
+
   // 1. Check configured GitHub repository
   if (repo && repo.includes('/')) {
     // Fetch recent releases to find the latest valid desktop app release (major < 50)
-    const releases = await fetchJson(`https://api.github.com/repos/${repo}/releases?per_page=10`);
+    const releases = await fetchJsonFn(`https://api.github.com/repos/${repo}/releases?per_page=10`);
     let ghData = null;
     if (Array.isArray(releases) && releases.length > 0) {
       ghData = releases.find(r => {
@@ -202,7 +232,7 @@ async function checkForUpdates(customRepo = null) {
       });
     }
     if (!ghData) {
-      ghData = await fetchJson(`https://api.github.com/repos/${repo}/releases/latest`);
+      ghData = await fetchJsonFn(`https://api.github.com/repos/${repo}/releases/latest`);
     }
 
     if (ghData && ghData.tag_name) {
@@ -220,22 +250,11 @@ async function checkForUpdates(customRepo = null) {
               checksumUrl = checksumAsset.browser_download_url;
             }
 
-            const isWin = process.platform === 'win32';
-            let chosenAsset = null;
-            if (isWin) {
-              const setupAsset = ghData.assets.find(a => a.name && a.name.endsWith('.exe') && /setup/i.test(a.name));
-              chosenAsset = setupAsset || ghData.assets.find(a => a.name && a.name.endsWith('.exe')) || ghData.assets[0];
-            } else {
-              const appImageAsset = ghData.assets.find(a => a.name && a.name.endsWith('.AppImage'));
-              chosenAsset = appImageAsset || ghData.assets[0];
-            }
-            if (chosenAsset) {
+            const chosenAsset = selectUpdateAsset(ghData.assets, { isWin, isPortable });
+            if (chosenAsset && isAllowedUpdateUrl(chosenAsset.browser_download_url)) {
               downloadUrl = chosenAsset.browser_download_url;
               assetName = chosenAsset.name || null;
             }
-          }
-          if (!downloadUrl && ghData.html_url) {
-            downloadUrl = ghData.html_url;
           }
         }
       }
@@ -251,6 +270,7 @@ async function checkForUpdates(customRepo = null) {
     checksumUrl,
     assetName,
     htmlUrl,
+    isPortable,
     lastChecked: new Date().toISOString()
   };
 }
@@ -258,6 +278,7 @@ async function checkForUpdates(customRepo = null) {
 module.exports = {
   getAppVersion,
   checkForUpdates,
+  selectUpdateAsset,
   isNewerVersion,
   isAllowedUpdateUrl,
   parseSha256Sums,

@@ -20,6 +20,7 @@
     "profileRunningBeforeImportCookies": "Профиль сейчас запущен. Остановите его перед импортом cookies.",
     "warmupAlreadyRunning": "Прогрев cookie уже запущен для этого профиля.",
     "noValidUrls": "Не указаны корректные http/https URL",
+    "cookiesMustBeArray": "JSON должен быть массивом cookies",
     "unknownError": "Неизвестная ошибка"
   },
   "proxy": {

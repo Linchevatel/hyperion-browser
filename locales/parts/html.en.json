@@ -110,7 +110,11 @@
     "sizeInfo": "0 MB / 0 MB",
     "speedInfo": "0 MB/s",
     "langTitle": "Interface language",
-    "langLabel": "Application interface language:"
+    "langLabel": "Application interface language:",
+    "chromeEngineTitle": "Browser engine (Chromium)",
+    "chromePathLabel": "Executable path:",
+    "selectChromeBtn": "Select Chrome path...",
+    "rescanChromeBtn": "Auto-detect"
   },
   "common": {
     "osLabel": "Operating system",

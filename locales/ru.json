@@ -46,7 +46,10 @@
     "filterExecutables": "Исполняемые файлы"
   },
   "status": {
+    "checking": "Проверка...",
     "detected": "Обнаружен",
+    "detectedPatched": "Пропатченный Chromium (C++)",
+    "detectedJsFallback": "Встроенный Chromium (JS-антидетект)",
     "notFound": "Не найден",
     "notDefined": "Не определен",
     "chromeMissing": "Ядро Chrome не найдено",
@@ -232,6 +235,8 @@
   },
   "settings": {
     "browserCoreNotFound": "Ядро браузера не найдено. Проверьте установку или обновите программу.",
+    "chromePathUpdated": "Путь к исполняемому файлу Chrome обновлен",
+    "chromeRescanned": "Ядро браузера определено автоматически",
     "saved": "Настройки сохранены",
     "cacheCleared": "Кэш успешно очищен для {count} профилей.",
     "backupSaved": "Резервная копия сохранена в файл: {path}",
@@ -259,7 +264,11 @@
     "sizeInfo": "0 МБ / 0 МБ",
     "speedInfo": "0 МБ/с",
     "langTitle": "Язык интерфейса",
-    "langLabel": "Язык интерфейса приложения:"
+    "langLabel": "Язык интерфейса приложения:",
+    "chromeEngineTitle": "Ядро браузера (Chromium)",
+    "chromePathLabel": "Путь к исполняемому файлу:",
+    "selectChromeBtn": "Указать путь к Chrome...",
+    "rescanChromeBtn": "Найти автоматически"
   },
   "bulk": {
     "startError": "Ошибка массового запуска",
@@ -556,6 +565,7 @@
     "profileRunningBeforeImportCookies": "Профиль сейчас запущен. Остановите его перед импортом cookies.",
     "warmupAlreadyRunning": "Прогрев cookie уже запущен для этого профиля.",
     "noValidUrls": "Не указаны корректные http/https URL",
+    "cookiesMustBeArray": "JSON должен быть массивом cookies",
     "unknownError": "Неизвестная ошибка"
   },
   "export": {

@@ -16,9 +16,9 @@ def deep_merge(dst, src, path='', collisions=None):
 for lang in ('ru', 'en'):
     merged, collisions = {}, []
     for part in sorted(glob.glob(f'locales/parts/*.{lang}.json')):
-        with open(part) as f:
+        with open(part, encoding='utf-8') as f:
             deep_merge(merged, json.load(f), collisions=collisions)
-    with open(f'locales/{lang}.json', 'w') as f:
+    with open(f'locales/{lang}.json', 'w', encoding='utf-8') as f:
         json.dump(merged, f, ensure_ascii=False, indent=2)
     n = sum(1 for _ in json.dumps(merged, ensure_ascii=False).split('": "')) 
     print(f'{lang}: merged, ~{n} строк, коллизий: {len(collisions)}')

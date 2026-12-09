@@ -625,6 +625,10 @@ const GPU_PROFILES = {
   ]
 };
 
+for (const g of GPU_PROFILES.windows) {
+  if (!g.preset) g.preset = 'windows_generic_angle';
+}
+
 const RESOLUTIONS = [
   // Mobile Smartphones (CSS Viewports)
   { width: 412, height: 915, label: "412 x 915 (Samsung Galaxy S24/S23 Ultra, Xiaomi 14)" },
@@ -982,6 +986,7 @@ function generateFingerprint(osName = "windows", profileId = null, browserVersio
       platform   = "MacIntel";
       chPlatform = "macOS";
       chVersion  = "14.5.0";
+      chArch     = /Apple M\d/i.test((gpu && (gpu.renderer || gpu.name)) || '') ? "arm" : "x86";
       pixelRatio = 2.0;
     } else {
       platform   = "Linux x86_64";
@@ -1059,7 +1064,7 @@ function generateFingerprint(osName = "windows", profileId = null, browserVersio
       unmasked_renderer: gpu.renderer,
       vendor:            gpu.gl_vendor,
       renderer:          gpu.gl_renderer,
-      preset:            (kit && kit.webgl && kit.webgl.preset) ? kit.webgl.preset : null
+      preset:            (kit && kit.webgl && kit.webgl.preset) ? kit.webgl.preset : (gpu.preset || (osName === 'windows' ? 'windows_generic_angle' : null))
     },
     kit_id:         kit ? kit.id : null,
     speech_voices:  (kit && kit.speechVoices) ? kit.speechVoices : [],
@@ -1077,21 +1082,37 @@ function generateFingerprint(osName = "windows", profileId = null, browserVersio
   if (overrides) {
     if (overrides.user_agent) fp.user_agent = overrides.user_agent;
     if (overrides.hardware) {
-      if (overrides.hardware.concurrency) fp.hardware.concurrency = parseInt(overrides.hardware.concurrency);
+      if (overrides.hardware.concurrency) fp.hardware.concurrency = parseInt(overrides.hardware.concurrency, 10);
       if (overrides.hardware.memory) {
-        fp.hardware.memory = parseInt(overrides.hardware.memory);
+        fp.hardware.memory = parseInt(overrides.hardware.memory, 10);
         fp.hardware.device_memory = approxDeviceMemory(fp.hardware.memory, isMobile);
       }
     }
     if (overrides.screen) {
-      if (overrides.screen.width) fp.screen.width = parseInt(overrides.screen.width);
-      if (overrides.screen.height) fp.screen.height = parseInt(overrides.screen.height);
+      const nextW = overrides.screen.width ? parseInt(overrides.screen.width, 10) : fp.screen.width;
+      const nextH = overrides.screen.height ? parseInt(overrides.screen.height, 10) : fp.screen.height;
+      const resChanged = nextW !== fp.screen.width || nextH !== fp.screen.height;
+      fp.screen.width = nextW;
+      fp.screen.height = nextH;
+      if (overrides.screen.avail_width) {
+        fp.screen.avail_width = parseInt(overrides.screen.avail_width, 10);
+      } else if (resChanged) {
+        fp.screen.avail_width = nextW;
+      }
+      if (overrides.screen.avail_height) {
+        fp.screen.avail_height = parseInt(overrides.screen.avail_height, 10);
+      } else if (resChanged) {
+        fp.screen.avail_height = Math.max(100, nextH - availHeightOffset);
+      }
       if (overrides.screen.pixel_ratio) fp.screen.pixel_ratio = parseFloat(overrides.screen.pixel_ratio);
     }
     if (overrides.webgl) {
       if (overrides.webgl.unmasked_renderer) {
         fp.webgl.unmasked_renderer = overrides.webgl.unmasked_renderer;
         fp.webgl.renderer = overrides.webgl.unmasked_renderer;
+        if (osName === 'macos' && !(overrides.client_hints && overrides.client_hints.architecture)) {
+          fp.client_hints.architecture = /Apple M\d/i.test(overrides.webgl.unmasked_renderer) ? 'arm' : 'x86';
+        }
       }
       if (overrides.webgl.unmasked_vendor) {
         fp.webgl.unmasked_vendor = overrides.webgl.unmasked_vendor;
@@ -1100,6 +1121,13 @@ function generateFingerprint(osName = "windows", profileId = null, browserVersio
       if (overrides.webgl.preset !== undefined) {
         fp.webgl.preset = overrides.webgl.preset;
       }
+    }
+    if (overrides.client_hints) {
+      if (overrides.client_hints.platform) fp.client_hints.platform = overrides.client_hints.platform;
+      if (overrides.client_hints.platform_version) fp.client_hints.platform_version = overrides.client_hints.platform_version;
+      if (overrides.client_hints.architecture) fp.client_hints.architecture = overrides.client_hints.architecture;
+      if (overrides.client_hints.bitness) fp.client_hints.bitness = overrides.client_hints.bitness;
+      if (overrides.client_hints.model !== undefined) fp.client_hints.model = overrides.client_hints.model;
     }
     if (overrides.timezone) fp.timezone = overrides.timezone;
     if (overrides.locale) fp.locale = overrides.locale;

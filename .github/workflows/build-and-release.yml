@@ -7,12 +7,20 @@ on:
         description: "Release tag (e.g. v1.0.0)"
         required: false
         default: ""
+      force_rebuild_chromium:
+        description: "Recompile Chromium core even if chromium-core release already exists"
+        type: boolean
+        default: false
+      require_patched_engine:
+        description: "Fail build if patched chromium-core asset is unavailable (no ungoogled fallback)"
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
 
 jobs:
-  # ── Linux: compile patched Chromium + package Hyperion ─────────────────
+  # ── Linux: download prebuilt patched Chromium or compile + package Hyperion ─
   build-linux:
     name: Build Hyperion Linux (.AppImage, .deb, .rpm)
     runs-on: [self-hosted, Linux, chromium-builder]
@@ -36,7 +44,7 @@ jobs:
       - name: Install NPM Dependencies
         run: npm install
 
-      # ── Compile Chromium from source with Hyperion patch ───────────────
+      # ── Resolve Chromium Version & Check Prebuilt Core Release ─────────
       - name: Resolve Chromium Version
         id: chromium_ver
         run: |
@@ -44,9 +52,28 @@ jobs:
           SRC_VER="${VER%%-*}"
           echo "full=$VER"    >> $GITHUB_OUTPUT
           echo "src=$SRC_VER" >> $GITHUB_OUTPUT
-          echo "Building Chromium $SRC_VER for Hyperion..."
+          echo "Target Chromium $SRC_VER ($VER) for Hyperion..."
 
+      - name: Try Prebuilt Patched Chromium Core (Linux)
+        id: prebuilt_linux
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ inputs.force_rebuild_chromium }}" = "true" ]; then
+            echo "use_prebuilt=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          if node scripts/download_engine.js --platform=linux64 --version="${{ steps.chromium_ver.outputs.full }}" --exact-version --require-patched; then
+            echo "use_prebuilt=true" >> $GITHUB_OUTPUT
+          else
+            echo "Prebuilt patched chromium-core-${{ steps.chromium_ver.outputs.full }} for linux64 not found; will compile from source."
+            rm -rf bundle/chrome
+            echo "use_prebuilt=false" >> $GITHUB_OUTPUT
+          fi
+
+      # ── Compile Chromium from source if prebuilt was skipped/missing ───
       - name: Sync Chromium Source
+        if: steps.prebuilt_linux.outputs.use_prebuilt != 'true'
         run: |
           CHROMIUM_SRC="${CHROMIUM_BUILD_DIR:-/build/chromium}/src"
           cd "$(dirname $CHROMIUM_SRC)"
@@ -66,6 +93,7 @@ jobs:
           fi
 
       - name: Apply Hyperion Fingerprint Patch
+        if: steps.prebuilt_linux.outputs.use_prebuilt != 'true'
         run: |
           CHROMIUM_SRC="${CHROMIUM_BUILD_DIR:-/build/chromium}/src"
           cd "$CHROMIUM_SRC"
@@ -86,6 +114,7 @@ jobs:
           echo "All patches applied successfully."
 
       - name: Configure GN Build
+        if: steps.prebuilt_linux.outputs.use_prebuilt != 'true'
         run: |
           export PATH="/opt/depot_tools:$PATH"
           CHROMIUM_SRC="${CHROMIUM_BUILD_DIR:-/build/chromium}/src"
@@ -115,33 +144,24 @@ jobs:
           fi
 
       - name: Compile Chromium
+        if: steps.prebuilt_linux.outputs.use_prebuilt != 'true'
         run: |
           export PATH="/opt/depot_tools:$PATH"
           OUT_DIR="${CHROMIUM_BUILD_DIR:-/build/chromium}/src/out/Release"
           cd "${CHROMIUM_BUILD_DIR:-/build/chromium}/src"
           autoninja -C "$OUT_DIR" chrome
 
-      # ── Copy compiled binary into Electron bundle dir ──────────────────
+      # ── Stage compiled binary into Electron bundle dir ─────────────────
       - name: Bundle Patched Chromium into Hyperion
+        if: steps.prebuilt_linux.outputs.use_prebuilt != 'true'
         run: |
           OUT_DIR="${CHROMIUM_BUILD_DIR:-/build/chromium}/src/out/Release"
           BUNDLE_DIR="${GITHUB_WORKSPACE}/bundle/chrome"
-          mkdir -p "$BUNDLE_DIR"
-
-          COPY_FILES=(
-            chrome
-            chrome_crashpad_handler
-            chrome_100_percent.pak chrome_200_percent.pak resources.pak
-            icudtl.dat v8_context_snapshot.bin snapshot_blob.bin
-            libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1
-            vk_swiftshader_icd.json
-          )
-          for f in "${COPY_FILES[@]}"; do
-            [ -f "$OUT_DIR/$f" ] && cp "$OUT_DIR/$f" "$BUNDLE_DIR/" || true
-          done
-          cp -r "$OUT_DIR/locales" "$BUNDLE_DIR/"
-          chmod +x "$BUNDLE_DIR/chrome"
-
+          node scripts/package_chromium_core.js \
+            --out-dir="$OUT_DIR" \
+            --stage-dir="$BUNDLE_DIR" \
+            --platform=linux64 \
+            --version="${{ steps.chromium_ver.outputs.full }}"
           echo "Bundled Chromium ${{ steps.chromium_ver.outputs.full }} → $BUNDLE_DIR"
           ls -lh "$BUNDLE_DIR/chrome"
 
@@ -191,7 +211,13 @@ jobs:
         run: npm install
 
       - name: Download Bundled Chromium Core (Windows)
-        run: node scripts/download_engine.js --platform=win64
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HYPERION_REQUIRE_PATCHED: ${{ inputs.require_patched_engine == true && '1' || '0' }}
+        run: |
+          VER=$(cat CHROMIUM_VERSION | tr -d '[:space:]')
+          node scripts/download_engine.js --platform=win64 --version="$VER"
 
       - name: Build Windows Installers (.exe)
         env:

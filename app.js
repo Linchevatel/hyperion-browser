@@ -249,8 +249,17 @@ let UPTIME_INTERVAL = null;
 let SELECTED_PROXY_META = { id: '', change_ip_url: '' };
 
 function approxDeviceMemory(ramGb, isMobile = false) {
-  if (isMobile) return ramGb >= 8 ? 8 : Math.max(1, ramGb);
-  return Math.min(ramGb, 8);
+  const mb = Math.round((Number(ramGb) || 0) * 1024);
+  if (mb <= 0) return isMobile ? 1 : 2;
+  let power = 0;
+  let lb = mb;
+  while (lb > 1) { lb >>= 1; power++; }
+  const lowerMb = 1 << power;
+  const upperMb = 1 << (power + 1);
+  const gb = (mb - lowerMb <= upperMb - mb) ? lowerMb / 1024 : upperMb / 1024;
+  const minM = isMobile ? 1 : 2;
+  const maxM = isMobile ? 8 : 32;
+  return Math.min(maxM, Math.max(minM, gb));
 }
 
 // DOM Elements - Main
@@ -374,11 +383,17 @@ async function checkSystemStatus() {
       }
       if (label) label.textContent = 'Hyperion v' + (status.version || '1.0.4');
       if (badge) {
-        badge.className = 'badge badge-success';
-        badge.textContent = t('status.detected');
-        badge.style.backgroundColor = 'rgba(16, 185, 129, 0.15)';
-        badge.style.color = '#34d399';
-        badge.style.borderColor = 'rgba(16, 185, 129, 0.3)';
+        badge.className = status.enginePatched ? 'badge badge-success' : 'badge badge-warning';
+        badge.textContent = status.enginePatched ? t('status.detectedPatched') : t('status.detectedJsFallback');
+        if (status.enginePatched) {
+          badge.style.backgroundColor = 'rgba(16, 185, 129, 0.15)';
+          badge.style.color = '#34d399';
+          badge.style.borderColor = 'rgba(16, 185, 129, 0.3)';
+        } else {
+          badge.style.backgroundColor = 'rgba(245, 158, 11, 0.15)';
+          badge.style.color = '#fbbf24';
+          badge.style.borderColor = 'rgba(245, 158, 11, 0.3)';
+        }
       }
     } else {
       if (dot) {
@@ -1404,6 +1419,8 @@ window.applyQuickPreset = async (presetKey) => {
       cores: 16,
       ram: 32,
       res: '2560x1440',
+      pixel_ratio: 1.0,
+      platformVersion: '15.0.0',
       gpuKeywords: ['RTX 4080', 'RTX 4090', 'RTX 4070', 'NVIDIA']
     },
     office: {
@@ -1411,6 +1428,8 @@ window.applyQuickPreset = async (presetKey) => {
       cores: 8,
       ram: 16,
       res: '1920x1080',
+      pixel_ratio: 1.0,
+      platformVersion: '10.0.0',
       gpuKeywords: ['Iris', 'UHD', 'Intel']
     },
     macbook: {
@@ -1418,6 +1437,8 @@ window.applyQuickPreset = async (presetKey) => {
       cores: 12,
       ram: 32,
       res: '2560x1600',
+      pixel_ratio: 2.0,
+      platformVersion: '14.5.0',
       gpuKeywords: ['Apple M3', 'Apple M2', 'Apple M1', 'Apple']
     },
     mobile: {
@@ -1425,6 +1446,8 @@ window.applyQuickPreset = async (presetKey) => {
       cores: 8,
       ram: 12,
       res: '412x915',
+      pixel_ratio: 3.5,
+      platformVersion: '14.0.0',
       gpuKeywords: ['Adreno', 'Mali', 'Qualcomm']
     }
   };
@@ -1440,7 +1463,16 @@ window.applyQuickPreset = async (presetKey) => {
   populateGpuDropdown(preset.os);
 
   // 2. Fetch matched OS fingerprint preview baseline
-  CURRENT_FP = await window.hyperion.getPreviewFingerprint(preset.os);
+  CURRENT_FP = await window.hyperion.getPreviewFingerprint(preset.os, {
+    screen: { pixel_ratio: preset.pixel_ratio },
+    client_hints: { platform_version: preset.platformVersion }
+  });
+  if (CURRENT_FP && CURRENT_FP.screen && preset.pixel_ratio) {
+    CURRENT_FP.screen.pixel_ratio = preset.pixel_ratio;
+  }
+  if (CURRENT_FP && CURRENT_FP.client_hints && preset.platformVersion) {
+    CURRENT_FP.client_hints.platform_version = preset.platformVersion;
+  }
   applyFingerprintToDropdowns(CURRENT_FP);
 
   // 3. Set Hardware specs
@@ -1678,6 +1710,7 @@ function syncFingerprintFromDropdowns() {
   const selectedGpuText = selFpGpu.value;
   const ram = parseInt(selFpRam.value, 10) || 16;
 
+  CURRENT_FP.os = os;
   CURRENT_FP.hardware = {
     ...(CURRENT_FP.hardware || {}),
     concurrency: parseInt(selFpCores.value, 10) || 8,
@@ -1688,17 +1721,31 @@ function syncFingerprintFromDropdowns() {
   const prevScreen = CURRENT_FP.screen || {};
   const resChanged = w !== prevScreen.width || h !== prevScreen.height;
   const availOffset = isMobile ? 0 : os === 'macos' ? 93 : 40;
+  let nextPixelRatio = prevScreen.pixel_ratio || (isMobile ? 3.0 : (os === 'macos' ? 2.0 : 1.0));
+  if (resChanged) {
+    const resLabel = selFpRes.selectedOptions?.[0]?.textContent || '';
+    const dprMatch = resLabel.match(/\(×([\d.]+)\)/);
+    if (dprMatch) {
+      nextPixelRatio = parseFloat(dprMatch[1]);
+    } else if (os === 'macos') {
+      nextPixelRatio = w >= 2560 ? 2.0 : 1.0;
+    } else if (!isMobile) {
+      nextPixelRatio = 1.0;
+    }
+  }
   CURRENT_FP.screen = {
     ...prevScreen,
     width: w,
     height: h,
     avail_width: resChanged || !prevScreen.avail_width ? w : prevScreen.avail_width,
-    avail_height: resChanged || !prevScreen.avail_height ? Math.max(100, h - availOffset) : prevScreen.avail_height
+    avail_height: resChanged || !prevScreen.avail_height ? Math.max(100, h - availOffset) : prevScreen.avail_height,
+    pixel_ratio: nextPixelRatio
   };
 
   const gpuList = DICTIONARIES?.GPU_PROFILES?.[os] || [];
   const gpuEntry = gpuList.find(g => g.renderer === selectedGpuText);
   const prevWebgl = CURRENT_FP.webgl || {};
+  const fallbackPreset = os === 'windows' ? 'windows_generic_angle' : null;
   if (gpuEntry) {
     CURRENT_FP.webgl = {
       ...prevWebgl,
@@ -1706,15 +1753,19 @@ function syncFingerprintFromDropdowns() {
       unmasked_renderer: gpuEntry.renderer,
       vendor: gpuEntry.gl_vendor || gpuEntry.vendor || prevWebgl.vendor,
       renderer: gpuEntry.gl_renderer || gpuEntry.renderer,
-      preset: gpuEntry.preset !== undefined ? gpuEntry.preset : null
+      preset: gpuEntry.preset || (prevWebgl.unmasked_renderer === gpuEntry.renderer ? prevWebgl.preset : fallbackPreset)
     };
   } else {
     CURRENT_FP.webgl = {
       ...prevWebgl,
       unmasked_renderer: selectedGpuText,
       renderer: selectedGpuText,
-      preset: prevWebgl.unmasked_renderer === selectedGpuText ? (prevWebgl.preset ?? null) : null
+      preset: prevWebgl.unmasked_renderer === selectedGpuText ? (prevWebgl.preset ?? fallbackPreset) : fallbackPreset
     };
+  }
+
+  if (os === 'macos' && CURRENT_FP.client_hints) {
+    CURRENT_FP.client_hints.architecture = /Apple M\d/i.test(selectedGpuText || '') ? 'arm' : 'x86';
   }
 
   CURRENT_FP.timezone = selFpTz.value;
@@ -2479,6 +2530,36 @@ function initEventListeners() {
       showToast(t('settings.saved'), 'success');
     } catch (e) {
       showToast(`${t('toast.saveError')}: ${e.message}`, 'error');
+    }
+  });
+
+  document.getElementById('btn-select-chrome-bin')?.addEventListener('click', async () => {
+    try {
+      const res = await window.hyperion.selectChromeBinary();
+      if (res) {
+        await checkSystemStatus();
+        if (res.exists) {
+          showToast(t('settings.chromePathUpdated'), 'success');
+        } else {
+          showToast(t('settings.browserCoreNotFound'), 'warning');
+        }
+      }
+    } catch (e) {
+      showToast(`${t('toast.error')}: ${e.message}`, 'error');
+    }
+  });
+
+  document.getElementById('btn-rescan-chrome-bin')?.addEventListener('click', async () => {
+    try {
+      const res = await window.hyperion.rescanChromeBinary();
+      await checkSystemStatus();
+      if (res && res.exists) {
+        showToast(t('settings.chromeRescanned'), 'success');
+      } else {
+        showToast(t('settings.browserCoreNotFound'), 'warning');
+      }
+    } catch (e) {
+      showToast(`${t('toast.error')}: ${e.message}`, 'error');
     }
   });
 

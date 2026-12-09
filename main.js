@@ -28,46 +28,22 @@ const {
   setupProfileFontConfig,
   buildChromeArgs,
   clearProfileCaches,
-  gracefulTerminateProcess
+  gracefulTerminateProcess,
+  detectPatchedChromeBinary,
+  detectEngineMajorVersion,
+  shouldUseSoftwareWebglFallback,
+  ensureWindowsSandboxPermissions
 } = require('./src/main/chrome-launcher');
 const { ensureProfileHelperExtension } = require('./src/main/profile-helper');
-
-function getPythonScriptPath(scriptName) {
-  // 1. Check unpacked asar path
-  const unpackedPath = path.join(__dirname.replace(/app\.asar$/, 'app.asar.unpacked'), scriptName);
-  if (fs.existsSync(unpackedPath)) return unpackedPath;
-
-  // 2. Check process.resourcesPath
-  if (process.resourcesPath) {
-    const resPath = path.join(process.resourcesPath, 'app.asar.unpacked', scriptName);
-    if (fs.existsSync(resPath)) return resPath;
-    const directResPath = path.join(process.resourcesPath, scriptName);
-    if (fs.existsSync(directResPath)) return directResPath;
-  }
-
-  // 3. Fallback to standard __dirname (works in dev and unpacked modes)
-  return path.join(__dirname, scriptName);
-}
-
-function getPythonCommand() {
-  const isWin = process.platform === 'win32';
-  if (isWin) {
-    const { execFileSync } = require('child_process');
-    for (const cmd of ['python', 'py', 'python3']) {
-      try {
-        execFileSync(cmd, ['--version'], { stdio: 'ignore' });
-        return cmd;
-      } catch (e) {}
-    }
-    return 'python';
-  }
-  return 'python3';
-}
-
+const { installExtension } = require('./src/main/ext-installer');
+const { importCookies, exportCookies } = require('./src/main/cookie-manager');
+const { runWarmupSession } = require('./src/main/warmup-runner');
 
 const os = require('os');
 const HOME = os.homedir();
-const CONFIG_DIR = path.join(HOME, '.config', 'hyperion-browser');
+const CONFIG_DIR = process.env.HYPERION_CONFIG_DIR
+  ? path.resolve(process.env.HYPERION_CONFIG_DIR)
+  : path.join(HOME, '.config', 'hyperion-browser');
 const PROFILES_FILE = path.join(CONFIG_DIR, 'profiles.json');
 const PROXIES_FILE = path.join(CONFIG_DIR, 'proxies.json');
 const EXTENSIONS_FILE = path.join(CONFIG_DIR, 'extensions.json');
@@ -76,6 +52,7 @@ const SETTINGS_FILE = path.join(CONFIG_DIR, 'settings.json');
 
 const PROFILES_DATA_DIR = path.join(CONFIG_DIR, 'profiles_data');
 const EXTENSIONS_DIR = path.join(CONFIG_DIR, 'extensions');
+
 function getChromeBinary() {
   const settings = readJson(SETTINGS_FILE, {});
   if (settings.chrome_path && fs.existsSync(settings.chrome_path)) {
@@ -150,12 +127,14 @@ function getChromeBinary() {
   return { path: defaultPath, exists: false };
 }
 
-// Real bundled engine major version (for UA consistency)
-function getEngineMajorVersion() {
-  try {
-    const ver = fs.readFileSync(path.join(__dirname, 'CHROMIUM_VERSION'), 'utf8').trim();
-    return (ver.split('.')[0] || '154');
-  } catch (e) { return '154'; }
+function isPatchedChromeBinary(chromePath) {
+  return detectPatchedChromeBinary(chromePath);
+}
+
+// Real engine major version detected from active browser binary (for UA & CRX consistency)
+function getEngineMajorVersion(chromePath = null) {
+  const targetPath = chromePath || getChromeBinary().path;
+  return detectEngineMajorVersion(targetPath, { fallbackDir: __dirname });
 }
 
 if (!fs.existsSync(CONFIG_DIR)) fs.mkdirSync(CONFIG_DIR, { recursive: true });
@@ -167,6 +146,7 @@ const RUNNING_PROCESSES = new Map(); // id -> ChildProcess
 const START_TIMES = new Map(); // id -> timestamp
 const RUNNING_BRIDGES = new Map(); // id -> { server, port, close }
 const WARMUP_PROCESSES = new Map(); // id -> ChildProcess
+const WARMUP_SESSIONS = new Map(); // id -> { abortController, promise }
 const WARMUP_ACTIVE = new Set(); // id currently preparing/running warmup
 const STARTING_PROFILES = new Set(); // id currently preparing/spawning browser
 
@@ -176,7 +156,7 @@ function isProfileProcessRunning(id) {
 }
 
 function isProfileWarmingUp(id) {
-  if (WARMUP_ACTIVE.has(id)) return true;
+  if (WARMUP_ACTIVE.has(id) || WARMUP_SESSIONS.has(id)) return true;
   const proc = WARMUP_PROCESSES.get(id);
   return Boolean(proc && proc.exitCode === null && proc.signalCode === null);
 }
@@ -203,13 +183,30 @@ function readJson(file, def = []) {
 
 function writeJson(file, data) {
   const str = JSON.stringify(data, null, 2);
+  const dir = path.dirname(file);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   const bak = file + '.bak';
   if (fs.existsSync(file)) {
     try { fs.copyFileSync(file, bak); } catch (e) {}
   }
+  const tmpFile = `${file}.tmp.${process.pid}.${Date.now()}`;
   try {
-    fs.writeFileSync(file, str, 'utf-8');
+    fs.writeFileSync(tmpFile, str, 'utf-8');
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        fs.renameSync(tmpFile, file);
+        return;
+      } catch (renameErr) {
+        if (attempt < 3 && (renameErr.code === 'EPERM' || renameErr.code === 'EBUSY' || renameErr.code === 'EACCES')) {
+          const until = Date.now() + 40 * (attempt + 1);
+          while (Date.now() < until) {}
+          continue;
+        }
+        throw renameErr;
+      }
+    }
   } catch (err) {
+    try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (e) {}
     try {
       fs.writeFileSync(file, str, 'utf-8');
     } catch (err2) {
@@ -379,7 +376,7 @@ function createWindow() {
     minHeight: 520,
     center: true,
     title: "Hyperion Anti-Detect Multibrowser",
-    icon: require('path').join(__dirname, 'assets/icon.png'),
+    icon: path.join(__dirname, process.platform === 'win32' ? 'assets/icon.ico' : 'assets/icon.png'),
     backgroundColor: "#070709",
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -392,21 +389,33 @@ function createWindow() {
   mainWindow.setMenuBarVisibility(false);
 }
 
-app.whenReady().then(() => {
-  i18nMain.init(ipcMain, {
-    getSystemLocale: () => app.getLocale(),
-    readSettings: () => readJson(SETTINGS_FILE, {}),
-    writeSettings: (patch) => {
-      const cur = readJson(SETTINGS_FILE, {});
-      fs.writeFileSync(SETTINGS_FILE, JSON.stringify({ ...cur, ...patch }, null, 2));
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
     }
   });
-  createWindow();
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  app.whenReady().then(() => {
+    i18nMain.init(ipcMain, {
+      getSystemLocale: () => app.getLocale(),
+      readSettings: () => readJson(SETTINGS_FILE, {}),
+      writeSettings: (patch) => {
+        const cur = readJson(SETTINGS_FILE, {});
+        writeJson(SETTINGS_FILE, { ...cur, ...patch });
+      }
+    });
+    createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
   });
-});
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
@@ -488,14 +497,25 @@ async function fullyTerminateAndPurgeProfile(id) {
     try { RUNNING_BRIDGES.get(id).close(); } catch (e) {}
     RUNNING_BRIDGES.delete(id);
   }
+  const profileDir = path.join(PROFILES_DATA_DIR, `profile_${id}`);
+  const warmupSession = WARMUP_SESSIONS.get(id);
+  WARMUP_SESSIONS.delete(id);
+  if (warmupSession) {
+    try { warmupSession.abortController.abort(); } catch (e) {}
+    if (warmupSession.promise) {
+      await Promise.race([
+        warmupSession.promise.catch(() => {}),
+        new Promise(r => setTimeout(r, 3000))
+      ]);
+    }
+  }
   const warmupProc = WARMUP_PROCESSES.get(id);
   WARMUP_PROCESSES.delete(id);
   WARMUP_ACTIVE.delete(id);
   if (warmupProc) {
-    await gracefulTerminateProcess(warmupProc, { graceMs: 2000 });
+    await gracefulTerminateProcess(warmupProc, { profileId: id, profileDir, graceMs: 2000 });
   }
 
-  const profileDir = path.join(PROFILES_DATA_DIR, `profile_${id}`);
   const proc = RUNNING_PROCESSES.get(id);
   RUNNING_PROCESSES.delete(id);
   START_TIMES.delete(id);
@@ -512,7 +532,11 @@ async function fullyTerminateAndPurgeProfile(id) {
     } catch (e) {
       try {
         const { execFileSync } = require('child_process');
-        execFileSync('rm', ['-rf', profileDir], { stdio: 'ignore' });
+        if (process.platform === 'win32') {
+          execFileSync('cmd.exe', ['/c', 'rmdir', '/s', '/q', profileDir], { windowsHide: true, stdio: 'ignore' });
+        } else {
+          execFileSync('rm', ['-rf', profileDir], { stdio: 'ignore' });
+        }
       } catch (e2) {}
     }
   }
@@ -557,7 +581,14 @@ ipcMain.handle('open-profile-folder', async (event, id) => {
 // ==========================================
 
 
-async function prepareProfileLaunchContext(p, { id, profiles, customUrls = null, includeUrls = true, trackBridge = true } = {}) {
+async function prepareProfileLaunchContext(p, {
+  id,
+  profiles,
+  customUrls = null,
+  includeUrls = true,
+  trackBridge = true,
+  enginePatched = true
+} = {}) {
   const profileDir = path.join(PROFILES_DATA_DIR, `profile_${id}`);
   if (!fs.existsSync(profileDir)) fs.mkdirSync(profileDir, { recursive: true });
 
@@ -605,38 +636,7 @@ async function prepareProfileLaunchContext(p, { id, profiles, customUrls = null,
     }
   }
 
-  // Always attach helper extension (media devices spoofing + speech voices + WebRTC disable).
-  // When local bridge handles proxy auth, do not expose proxy credentials via webRequest.
-  const helperProxyUser = (!bridgeServer && p.proxy && p.proxy.enabled && p.proxy.user != null && String(p.proxy.user) !== '')
-    ? String(p.proxy.user)
-    : null;
-  const helperProxyPass = helperProxyUser !== null
-    ? (p.proxy.pass != null ? String(p.proxy.pass) : '')
-    : null;
-  const helperExt = ensureProfileHelperExtension(
-    profileDir,
-    helperProxyUser,
-    helperProxyPass,
-    p.os || 'windows',
-    id,
-    fp.speech_voices || [],
-    fp.webrtc_mode || 'proxy_only'
-  );
-  if (helperExt) extPaths.push(helperExt);
-
-  const settings = readJson(SETTINGS_FILE, {});
-  const args = buildChromeArgs({
-    profile: p,
-    profileDir,
-    fp,
-    extPaths,
-    customUrls,
-    settings,
-    proxyServerUrl,
-    webglPresetsDir: path.join(__dirname, 'data', 'webgl_presets'),
-    includeUrls
-  });
-
+  // Compute effective timezone before building helper extension (needed for Windows Chromium which ignores TZ env)
   const spawnEnv = { ...process.env };
   let effectiveTz = (fp.timezone && fp.timezone !== 'auto') ? fp.timezone : null;
   if (!effectiveTz && p.proxy && p.proxy.enabled) {
@@ -657,10 +657,64 @@ async function prepareProfileLaunchContext(p, { id, profiles, customUrls = null,
     spawnEnv.TZ = effectiveTz;
   }
 
+  const webglPresetsDir = path.join(__dirname, 'data', 'webgl_presets');
+  let webglPresetData = null;
+  if (!enginePatched && fp.webgl?.preset) {
+    try {
+      const presetFile = path.join(webglPresetsDir, `${fp.webgl.preset}.json`);
+      if (fs.existsSync(presetFile)) {
+        webglPresetData = JSON.parse(fs.readFileSync(presetFile, 'utf8'));
+      }
+    } catch (e) {}
+  }
+
+  // Always attach helper extension (media devices + timezone + JS fallback spoofing + WebRTC + proxy auth).
+  // When local bridge handles proxy auth, do not expose proxy credentials via webRequest.
+  const helperProxyUser = (!bridgeServer && p.proxy && p.proxy.enabled && p.proxy.user != null && String(p.proxy.user) !== '')
+    ? String(p.proxy.user)
+    : null;
+  const helperProxyPass = helperProxyUser !== null
+    ? (p.proxy.pass != null ? String(p.proxy.pass) : '')
+    : null;
+  const helperExt = ensureProfileHelperExtension(
+    profileDir,
+    helperProxyUser,
+    helperProxyPass,
+    p.os || 'windows',
+    id,
+    fp.speech_voices || [],
+    fp.webrtc_mode || 'proxy_only',
+    {
+      hostPlatform: process.platform,
+      timezone: effectiveTz,
+      enginePatched,
+      fp,
+      webglPresetData
+    }
+  );
+  if (helperExt) extPaths.push(helperExt);
+
+  const settings = readJson(SETTINGS_FILE, {});
+  const softwareWebgl = shouldUseSoftwareWebglFallback(settings);
+  const args = buildChromeArgs({
+    profile: p,
+    profileDir,
+    fp,
+    extPaths,
+    customUrls,
+    settings,
+    proxyServerUrl,
+    webglPresetsDir,
+    includeUrls,
+    enginePatched,
+    softwareWebgl,
+    hostPlatform: process.platform
+  });
+
   // Isolated Fonts: Load application-packaged fonts without installing in host system
   setupProfileFontConfig(profileDir, path.join(__dirname, 'fonts'), p.os || 'windows', spawnEnv);
 
-  return { profileDir, fp, args, spawnEnv, bridgeServer, settings };
+  return { profileDir, fp, args, spawnEnv, bridgeServer, settings, enginePatched };
 }
 
 async function startProfileProcess(id, customUrls = null) {
@@ -678,6 +732,8 @@ async function startProfileProcess(id, customUrls = null) {
     throw new Error(i18nMain.t('err.chromeNotFound', { binName }));
   }
   const CHROME_BIN = chromeInfo.path;
+  ensureWindowsSandboxPermissions(CHROME_BIN);
+  const enginePatched = isPatchedChromeBinary(CHROME_BIN);
 
   const profileDir = path.join(PROFILES_DATA_DIR, `profile_${id}`);
   if (!fs.existsSync(profileDir)) fs.mkdirSync(profileDir, { recursive: true });
@@ -699,6 +755,9 @@ async function startProfileProcess(id, customUrls = null) {
       detached: true,
       stdio: 'ignore'
     });
+    forwardProc.on('error', (err) => {
+      console.error('Failed to forward URL to Chrome:', err);
+    });
     forwardProc.unref();
     return { status: 'urls_opened', pid: RUNNING_PROCESSES.get(id).pid };
   }
@@ -714,7 +773,8 @@ async function startProfileProcess(id, customUrls = null) {
       profiles,
       customUrls,
       includeUrls: true,
-      trackBridge: true
+      trackBridge: true,
+      enginePatched
     });
 
     const child = spawn(CHROME_BIN, args, {
@@ -723,6 +783,22 @@ async function startProfileProcess(id, customUrls = null) {
       env: spawnEnv
     });
 
+    await new Promise((resolve, reject) => {
+      const onSpawn = () => {
+        child.removeListener('error', onErr);
+        resolve();
+      };
+      const onErr = (err) => {
+        child.removeListener('spawn', onSpawn);
+        reject(err);
+      };
+      child.once('spawn', onSpawn);
+      child.once('error', onErr);
+    });
+
+    child.on('error', (err) => {
+      console.error('Chrome child process error:', err);
+    });
     child.unref();
     RUNNING_PROCESSES.set(id, child);
     START_TIMES.set(id, Date.now());
@@ -746,6 +822,14 @@ async function startProfileProcess(id, customUrls = null) {
     });
 
     return { status: 'started', pid: child.pid };
+  } catch (err) {
+    RUNNING_PROCESSES.delete(id);
+    START_TIMES.delete(id);
+    if (RUNNING_BRIDGES.has(id)) {
+      try { RUNNING_BRIDGES.get(id).close(); } catch (e) {}
+      RUNNING_BRIDGES.delete(id);
+    }
+    throw err;
   } finally {
     STARTING_PROFILES.delete(id);
   }
@@ -945,58 +1029,44 @@ ipcMain.handle('install-extension', async (event, rawExtId) => {
     extId = match[1].toLowerCase();
   }
   const targetDir = path.join(EXTENSIONS_DIR, extId);
-  const scriptPath = getPythonScriptPath('ext_installer.py');
-  const pyCmd = getPythonCommand();
-
-  return new Promise((resolve) => {
-    execFile(pyCmd, [scriptPath, extId, targetDir], (error, stdout, stderr) => {
-      if (stdout) {
-        try {
-          const res = JSON.parse(stdout);
-          if (res.success) {
-            const installed = readJson(EXTENSIONS_FILE, []);
-            const popular = POPULAR_EXTENSIONS.find(p => p.id === extId);
-            const extRecord = {
-              id: extId,
-              name: popular?.name || res.name || extId,
-              description: popular?.description || i18nMain.t('ext.customExtension'),
-              version: res.version || '1.0',
-              path: targetDir,
-              icon: popular?.icon || '🧩',
-              installedAt: Date.now()
-            };
-            const existingIdx = installed.findIndex(e => e.id === extId);
-            if (existingIdx !== -1) {
-              installed[existingIdx] = extRecord;
-            } else {
-              installed.push(extRecord);
-            }
-            writeJson(EXTENSIONS_FILE, installed);
-            return resolve({ success: true, extension: extRecord });
-          } else {
-            const errMap = {
-              not_found: () => i18nMain.t('ext.err.notFound'),
-              http_error: (r) => i18nMain.t('ext.err.httpError', { status: r.status || '', reason: r.reason || '' }),
-              network_error: (r) => i18nMain.t('ext.err.networkError', { detail: r.detail || '' }),
-              mv2_deprecated: () => i18nMain.t('ext.err.mv2Deprecated'),
-              invalid_crx: () => i18nMain.t('ext.err.invalidCrx'),
-              extract_error: (r) => i18nMain.t('ext.err.extractError', { detail: r.detail || '' })
-            };
-            const localizedErr = (res.error_code && errMap[res.error_code])
-              ? errMap[res.error_code](res)
-              : (res.error || i18nMain.t('err.extInstall'));
-            return resolve({ success: false, error: localizedErr });
-          }
-        } catch (e) {
-          // stdout wasn't json
-        }
+  try {
+    const res = await installExtension(extId, targetDir, { chromeMajor: getEngineMajorVersion() });
+    if (res && res.success) {
+      const installed = readJson(EXTENSIONS_FILE, []);
+      const popular = POPULAR_EXTENSIONS.find(p => p.id === extId);
+      const extRecord = {
+        id: extId,
+        name: popular?.name || res.name || extId,
+        description: popular?.description || i18nMain.t('ext.customExtension'),
+        version: res.version || '1.0',
+        path: targetDir,
+        icon: popular?.icon || '🧩',
+        installedAt: Date.now()
+      };
+      const existingIdx = installed.findIndex(e => e.id === extId);
+      if (existingIdx !== -1) {
+        installed[existingIdx] = extRecord;
+      } else {
+        installed.push(extRecord);
       }
-      if (error) {
-        return resolve({ success: false, error: stderr || error.message });
-      }
-      return resolve({ success: false, error: i18nMain.t('err.extInstallerUnknown') });
-    });
-  });
+      writeJson(EXTENSIONS_FILE, installed);
+      return { success: true, extension: extRecord };
+    }
+    const errMap = {
+      not_found: () => i18nMain.t('ext.err.notFound'),
+      http_error: (r) => i18nMain.t('ext.err.httpError', { status: r.status || '', reason: r.reason || '' }),
+      network_error: (r) => i18nMain.t('ext.err.networkError', { detail: r.detail || '' }),
+      mv2_deprecated: () => i18nMain.t('ext.err.mv2Deprecated'),
+      invalid_crx: () => i18nMain.t('ext.err.invalidCrx'),
+      extract_error: (r) => i18nMain.t('ext.err.extractError', { detail: r.detail || '' })
+    };
+    const localizedErr = (res && res.error_code && errMap[res.error_code])
+      ? errMap[res.error_code](res)
+      : ((res && res.error) || i18nMain.t('err.extInstall'));
+    return { success: false, error: localizedErr };
+  } catch (e) {
+    return { success: false, error: e.message || i18nMain.t('err.extInstallerUnknown') };
+  }
 });
 
 ipcMain.handle('pick-extension-folder', async () => {
@@ -1351,44 +1421,26 @@ ipcMain.handle('import-cookies', async (event, profileId, cookiesJson) => {
     return { success: false, error: i18nMain.t('err.warmupRunning') };
   }
   const dbPath = resolveProfileCookieDbPath(profileId, true);
-  const scriptPath = getPythonScriptPath('cookie_manager.py');
-
-  return new Promise((resolve) => {
-    const py = spawn(getPythonCommand(), [scriptPath, 'import', dbPath]);
-    let stdout = '', stderr = '';
-    py.stdout.on('data', d => stdout += d.toString());
-    py.stderr.on('data', d => stderr += d.toString());
-    py.on('close', code => {
-      try {
-        const res = JSON.parse(stdout);
-        resolve(res);
-      } catch (e) {
-        resolve({ success: false, error: stderr || stdout || e.message });
-      }
-    });
-    py.stdin.write(typeof cookiesJson === 'string' ? cookiesJson : JSON.stringify(cookiesJson));
-    py.stdin.end();
-  });
+  try {
+    const data = typeof cookiesJson === 'string' ? JSON.parse(cookiesJson) : cookiesJson;
+    if (!Array.isArray(data)) {
+      return { success: false, error: i18nMain.t('err.cookiesMustBeArray') };
+    }
+    const count = importCookies(dbPath, data);
+    return { success: true, count };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
 });
 
 ipcMain.handle('export-cookies', async (event, profileId) => {
   const dbPath = resolveProfileCookieDbPath(profileId, false);
-  const scriptPath = getPythonScriptPath('cookie_manager.py');
-
-  return new Promise((resolve) => {
-    const py = spawn(getPythonCommand(), [scriptPath, 'export', dbPath]);
-    let stdout = '', stderr = '';
-    py.stdout.on('data', d => stdout += d.toString());
-    py.stderr.on('data', d => stderr += d.toString());
-    py.on('close', code => {
-      try {
-        const res = JSON.parse(stdout);
-        resolve(res);
-      } catch (e) {
-        resolve({ success: false, error: stderr || stdout || e.message });
-      }
-    });
-  });
+  try {
+    const cookies = exportCookies(dbPath);
+    return { success: true, cookies };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
 });
 
 // ==========================================
@@ -1447,10 +1499,11 @@ ipcMain.handle('bulk-create-profiles', async (event, config) => {
 
   const profiles = readJson(PROFILES_FILE, []);
   const created = [];
+  const engineMajor = getEngineMajorVersion();
 
   for (let i = 1; i <= count; i++) {
     const id = require('crypto').randomUUID();
-    const fp = generateFingerprint(os, id, getEngineMajorVersion());
+    const fp = generateFingerprint(os, id, engineMajor);
     if (startUrls.length > 0) {
       fp.start_url = startUrls[0];
     }
@@ -1458,7 +1511,7 @@ ipcMain.handle('bulk-create-profiles', async (event, config) => {
       id,
       name: `${baseName} #${profiles.length + 1}`,
       os,
-      browser_version: getEngineMajorVersion(),
+      browser_version: engineMajor,
       folder: folder,
       tags: tags,
       notes: i18nMain.t('profile.bulkCreatedNote', { date: new Date().toLocaleDateString(i18nMain.getLang() === 'en' ? 'en-US' : 'ru-RU') }),
@@ -1497,11 +1550,7 @@ ipcMain.handle('export-profile-package', async (event, profileId) => {
   let cookies = [];
   if (fs.existsSync(dbPath)) {
     try {
-      const scriptPath = getPythonScriptPath('cookie_manager.py');
-      const { execFileSync } = require('child_process');
-      const out = execFileSync(getPythonCommand(), [scriptPath, 'export', dbPath]);
-      const res = JSON.parse(out.toString());
-      if (res.success) cookies = res.cookies;
+      cookies = exportCookies(dbPath);
     } catch (e) {}
   }
 
@@ -1546,11 +1595,7 @@ ipcMain.handle('import-profile-package', async (event) => {
   if (pkg.cookies && pkg.cookies.length > 0) {
     const dbPath = resolveProfileCookieDbPath(newId, true);
     try {
-      const scriptPath = getPythonScriptPath('cookie_manager.py');
-      const { spawnSync } = require('child_process');
-      spawnSync(getPythonCommand(), [scriptPath, 'import', dbPath], {
-        input: JSON.stringify(pkg.cookies)
-      });
+      importCookies(dbPath, pkg.cookies);
     } catch (e) {}
   }
 
@@ -1588,108 +1633,60 @@ ipcMain.handle('warmup-profile', async (event, profileId, customUrls) => {
     throw new Error(i18nMain.t('err.chromeNotFound', { binName }));
   }
   const CHROME_BIN = chromeInfo.path;
-  const scriptPath = getPythonScriptPath('warmup_robot.py');
+  ensureWindowsSandboxPermissions(CHROME_BIN);
+  const enginePatched = isPatchedChromeBinary(CHROME_BIN);
 
   WARMUP_ACTIVE.add(profileId);
   let bridgeServer = null;
-  let py = null;
+  const abortController = new AbortController();
 
   try {
     const ctx = await prepareProfileLaunchContext(p, {
       id: profileId,
       profiles,
       includeUrls: false,
-      trackBridge: false
+      trackBridge: false,
+      enginePatched
     });
     const { profileDir, args, spawnEnv } = ctx;
     bridgeServer = ctx.bridgeServer;
 
     const proxyFlag = args.find(a => a.startsWith('--proxy-server='));
-    const proxyArg = proxyFlag ? proxyFlag.slice('--proxy-server='.length) : 'none';
-    const warmupEnv = {
-      ...spawnEnv,
-      HYPERION_WARMUP_ARGS_JSON: JSON.stringify(args)
-    };
+    const proxyArg = proxyFlag ? proxyFlag.slice('--proxy-server='.length) : null;
 
-    return await new Promise((resolve) => {
-      let finished = false;
-      const closeBridge = () => {
-        if (bridgeServer) {
-          try { bridgeServer.close(); } catch (e) {}
-          bridgeServer = null;
-        }
-      };
-      const cleanupWarmup = () => {
-        WARMUP_PROCESSES.delete(profileId);
-        WARMUP_ACTIVE.delete(profileId);
-        closeBridge();
-      };
-
-      py = spawn(getPythonCommand(), [scriptPath, CHROME_BIN, profileDir, proxyArg], {
-        env: warmupEnv,
-        detached: process.platform !== 'win32'
-      });
-      WARMUP_PROCESSES.set(profileId, py);
-      let stdout = '', stderr = '';
-
-      py.stdout.on('data', d => {
-        const text = d.toString();
-        stdout += text;
-        const lines = text.split('\n');
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (trimmed.startsWith('{"type": "progress"') || trimmed.startsWith('{"type":"progress"')) {
-            try {
-              const data = JSON.parse(trimmed);
-              event.sender.send('warmup-progress', data);
-            } catch (e) {}
-          }
-        }
-      });
-      py.stderr.on('data', d => stderr += d.toString());
-      py.on('error', (err) => {
-        if (finished) return;
-        finished = true;
-        cleanupWarmup();
-        resolve({ success: false, error: err.message });
-      });
-      py.on('close', () => {
-        if (finished) return;
-        finished = true;
-        cleanupWarmup();
+    const promise = runWarmupSession({
+      chromeBin: CHROME_BIN,
+      profileDir,
+      urls: validCustomUrls,
+      proxy: proxyArg,
+      extraArgs: args,
+      spawnEnv,
+      signal: abortController.signal,
+      onProgress: (data) => {
         try {
-          const lines = stdout.trim().split('\n');
-          let res = null;
-          for (let i = lines.length - 1; i >= 0; i--) {
-            try {
-              const parsed = JSON.parse(lines[i]);
-              if (parsed.success !== undefined) {
-                res = parsed;
-                break;
-              }
-            } catch (e) {}
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('warmup-progress', data);
           }
-          if (res) {
-            resolve(res);
-          } else {
-            resolve({ success: false, error: stderr || stdout || i18nMain.t('err.unknownError') });
-          }
-        } catch (e) {
-          resolve({ success: false, error: stderr || stdout || e.message });
+        } catch (e) {}
+      },
+      onProcessChange: (proc) => {
+        if (proc) {
+          WARMUP_PROCESSES.set(profileId, proc);
+        } else {
+          WARMUP_PROCESSES.delete(profileId);
         }
-      });
-      if (validCustomUrls && validCustomUrls.length > 0) {
-        py.stdin.write(validCustomUrls.join('\n') + '\n');
       }
-      py.stdin.end();
     });
-  } catch (err) {
+
+    WARMUP_SESSIONS.set(profileId, { abortController, promise });
+    return await promise;
+  } finally {
+    WARMUP_SESSIONS.delete(profileId);
     WARMUP_PROCESSES.delete(profileId);
     WARMUP_ACTIVE.delete(profileId);
     if (bridgeServer) {
       try { bridgeServer.close(); } catch (e) {}
     }
-    throw err;
   }
 });
 
@@ -1838,10 +1835,13 @@ ipcMain.handle('rescan-chrome-binary', async () => {
 
 ipcMain.handle('get-system-status', async () => {
   const chromeInfo = getChromeBinary();
+  const resolvedBin = chromeInfo.exists ? chromeInfo.path : null;
   return {
     engine: "Hyperion v" + app.getVersion(), version: app.getVersion(),
     binary: chromeInfo.path,
     binaryExists: chromeInfo.exists,
+    enginePatched: resolvedBin ? isPatchedChromeBinary(resolvedBin) : false,
+    engineVersion: getEngineMajorVersion(resolvedBin),
     os: process.platform,
     arch: process.arch,
     profilesCount: readJson(PROFILES_FILE, []).length,
@@ -1854,7 +1854,7 @@ ipcMain.handle('get-system-status', async () => {
 let IS_QUITTING_AFTER_CLEANUP = false;
 
 app.on('before-quit', async (event) => {
-  if (IS_QUITTING_AFTER_CLEANUP || (RUNNING_PROCESSES.size === 0 && WARMUP_PROCESSES.size === 0)) {
+  if (IS_QUITTING_AFTER_CLEANUP || (RUNNING_PROCESSES.size === 0 && WARMUP_PROCESSES.size === 0 && WARMUP_SESSIONS.size === 0)) {
     for (const bridge of RUNNING_BRIDGES.values()) {
       try { bridge.close(); } catch (e) {}
     }
@@ -1865,16 +1865,25 @@ app.on('before-quit', async (event) => {
   IS_QUITTING_AFTER_CLEANUP = true;
   try {
     const ids = Array.from(RUNNING_PROCESSES.keys());
+    const warmupSessions = Array.from(WARMUP_SESSIONS.values());
     const warmupEntries = Array.from(WARMUP_PROCESSES.entries());
+    WARMUP_SESSIONS.clear();
     WARMUP_PROCESSES.clear();
     WARMUP_ACTIVE.clear();
-    await Promise.all([
-      ...ids.map(id => stopProfileProcess(id)),
-      ...warmupEntries.map(([id, wp]) => gracefulTerminateProcess(wp, {
-        profileId: id,
-        profileDir: path.join(PROFILES_DATA_DIR, `profile_${id}`),
-        graceMs: 2000
-      }))
+    for (const s of warmupSessions) {
+      try { s.abortController.abort(); } catch (e) {}
+    }
+    await Promise.race([
+      Promise.all([
+        ...ids.map(id => stopProfileProcess(id)),
+        ...warmupSessions.map(s => (s.promise ? s.promise.catch(() => {}) : Promise.resolve())),
+        ...warmupEntries.map(([id, wp]) => gracefulTerminateProcess(wp, {
+          profileId: id,
+          profileDir: path.join(PROFILES_DATA_DIR, `profile_${id}`),
+          graceMs: 2000
+        }))
+      ]),
+      new Promise(r => setTimeout(r, 5000))
     ]);
   } catch (e) {}
   app.quit();
@@ -2024,53 +2033,84 @@ ipcMain.handle('install-app-update', async () => {
   }
 
   const isWin = process.platform === 'win32';
+  const updateExe = PENDING_UPDATE_FILE;
 
   if (isWin) {
     const launcherBat = path.join(os.tmpdir(), `hyperion_updater_${Date.now()}.bat`);
     const appExe = process.execPath;
-    const updateExe = PENDING_UPDATE_FILE;
     const appDir = path.dirname(appExe);
+    const portableExe = process.env.PORTABLE_EXECUTABLE_FILE || '';
 
-    const batContent = `@echo off
-setlocal enabledelayedexpansion
-timeout /t 2 /nobreak > nul
+    const waitSection = [
+      '@echo off',
+      'chcp 65001 > nul',
+      'setlocal',
+      `set "APP_PID=${process.pid}"`,
+      'set /a WAIT_COUNT=0',
+      ':wait_loop',
+      'tasklist /FI "PID eq %APP_PID%" 2>nul | findstr /R /C:"\\<%APP_PID%\\>" >nul',
+      'if %ERRORLEVEL%==0 (',
+      '  if %WAIT_COUNT% LSS 15 (',
+      '    set /a WAIT_COUNT+=1',
+      '    ping -n 2 127.0.0.1 > nul',
+      '    goto wait_loop',
+      '  )',
+      ')',
+      ''
+    ].join('\r\n');
 
-REM 1. Run the update installer
-start "" /wait "${updateExe}" /S
-timeout /t 2 /nobreak > nul
+    const applySection = portableExe
+      ? [
+          'set /a COPY_TRIES=0',
+          ':copy_loop',
+          `copy /Y "${updateExe}" "${portableExe}" > nul 2>&1`,
+          'if errorlevel 1 (',
+          '  if %COPY_TRIES% LSS 10 (',
+          '    set /a COPY_TRIES+=1',
+          '    ping -n 2 127.0.0.1 > nul',
+          '    goto copy_loop',
+          '  )',
+          ') else (',
+          `  del /F /Q "${updateExe}" > nul 2>&1`,
+          ')',
+          `start "" "${portableExe}"`,
+          ''
+        ].join('\r\n')
+      : [
+          `start "" /wait "${updateExe}" /S`,
+          `del /F /Q "${updateExe}" > nul 2>&1`,
+          'ping -n 2 127.0.0.1 > nul',
+          '',
+          'set "TARGET_EXE="',
+          `if exist "${appExe}" set "TARGET_EXE=${appExe}"`,
+          'if not defined TARGET_EXE if exist "%LOCALAPPDATA%\\Programs\\hyperion-browser\\Hyperion Browser.exe" set "TARGET_EXE=%LOCALAPPDATA%\\Programs\\hyperion-browser\\Hyperion Browser.exe"',
+          'if not defined TARGET_EXE if exist "%LOCALAPPDATA%\\Programs\\hyperion-browser\\hyperion-browser.exe" set "TARGET_EXE=%LOCALAPPDATA%\\Programs\\hyperion-browser\\hyperion-browser.exe"',
+          'if not defined TARGET_EXE if exist "%ProgramFiles%\\Hyperion Browser\\Hyperion Browser.exe" set "TARGET_EXE=%ProgramFiles%\\Hyperion Browser\\Hyperion Browser.exe"',
+          'if not defined TARGET_EXE if exist "%ProgramFiles%\\Hyperion Browser\\hyperion-browser.exe" set "TARGET_EXE=%ProgramFiles%\\Hyperion Browser\\hyperion-browser.exe"',
+          `if not defined TARGET_EXE if exist "${appDir}\\Hyperion Browser.exe" set "TARGET_EXE=${appDir}\\Hyperion Browser.exe"`,
+          `if not defined TARGET_EXE if exist "${appDir}\\hyperion-browser.exe" set "TARGET_EXE=${appDir}\\hyperion-browser.exe"`,
+          '',
+          'if defined TARGET_EXE (',
+          '  for %%F in ("%TARGET_EXE%") do start "" /D "%%~dpF" "%TARGET_EXE%"',
+          ') else (',
+          `  start "" "${appExe}"`,
+          ')',
+          ''
+        ].join('\r\n');
 
-REM 2. Locate the updated executable
-set "TARGET_EXE=${appExe}"
-if not exist "!TARGET_EXE!" (
-  if exist "%LOCALAPPDATA%\Programs\hyperion-browser\hyperion-browser.exe" (
-    set "TARGET_EXE=%LOCALAPPDATA%\Programs\hyperion-browser\hyperion-browser.exe"
-  ) else if exist "%ProgramFiles%\Hyperion Browser\hyperion-browser.exe" (
-    set "TARGET_EXE=%ProgramFiles%\Hyperion Browser\hyperion-browser.exe"
-  ) else if exist "%ProgramFiles(x86)%\Hyperion Browser\hyperion-browser.exe" (
-    set "TARGET_EXE=%ProgramFiles(x86)%\Hyperion Browser\hyperion-browser.exe"
-  ) else if exist "${appDir}\hyperion-browser.exe" (
-    set "TARGET_EXE=${appDir}\hyperion-browser.exe"
-  )
-)
-
-REM 3. Relaunch the application safely
-if exist "!TARGET_EXE!" (
-  for %%F in ("!TARGET_EXE!") do set "EXE_DIR=%%~dpF"
-  start "" /D "!EXE_DIR!" "!TARGET_EXE!"
-) else (
-  REM Fallback to original path if not located
-  start "" "${appExe}"
-)
-
-del "%~f0"
-`;
+    const batContent = waitSection + applySection + 'del "%~f0"\r\n';
     fs.writeFileSync(launcherBat, batContent, 'utf-8');
 
     const p = spawn('cmd.exe', ['/c', launcherBat], {
       detached: true,
-      stdio: 'ignore'
+      stdio: 'ignore',
+      windowsHide: true
+    });
+    p.on('error', (err) => {
+      console.error('Failed to spawn Windows update script:', err);
     });
     p.unref();
+    PENDING_UPDATE_FILE = null;
     app.quit();
     return { success: true };
   } else {
@@ -2099,7 +2139,7 @@ fi
 rm -f "$0"
 `;
       fs.writeFileSync(launcherSh, shContent, { mode: 0o755 });
-      const p = spawn('/bin/sh', [launcherSh, PENDING_UPDATE_FILE, currentAppImage, String(process.pid)], {
+      const p = spawn('/bin/sh', [launcherSh, updateExe, currentAppImage, String(process.pid)], {
         detached: true,
         stdio: 'ignore'
       });
@@ -2107,18 +2147,19 @@ rm -f "$0"
         console.error('Failed to spawn Linux update script:', err);
       });
       p.unref();
+      PENDING_UPDATE_FILE = null;
       app.quit();
       return { success: true };
     } else {
       // Non-AppImage Linux install (.deb / .rpm / dev): never execute downloaded binary from /tmp
       // (may be mounted noexec and would not upgrade the system package).
       try {
-        shell.showItemInFolder(PENDING_UPDATE_FILE);
+        shell.showItemInFolder(updateExe);
       } catch (e) {}
       if (LAST_UPDATE_INFO && LAST_UPDATE_INFO.htmlUrl && updater.isAllowedUpdateUrl(LAST_UPDATE_INFO.htmlUrl)) {
         try { shell.openExternal(LAST_UPDATE_INFO.htmlUrl); } catch (e) {}
       }
-      throw new Error(i18nMain.t('update.appImageOnly', { filePath: PENDING_UPDATE_FILE }));
+      throw new Error(i18nMain.t('update.appImageOnly', { filePath: updateExe }));
     }
   }
 });

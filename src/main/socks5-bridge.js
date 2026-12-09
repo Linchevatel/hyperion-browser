@@ -337,16 +337,19 @@ function injectHttpProxyAuth(buf, user, pass) {
   }
 
   const isConnect = parts[0].toUpperCase() === 'CONNECT';
-  const safeUser = user != null ? String(user) : '';
+  const hasAuthUser = user != null && String(user) !== '';
+  const safeUser = hasAuthUser ? String(user) : '';
   const safePass = pass != null ? String(pass) : '';
-  const authHeader = 'Proxy-Authorization: Basic ' + Buffer.from(`${safeUser}:${safePass}`, 'utf8').toString('base64');
 
   const filteredHeaders = lines.slice(1).filter((line) => {
-    if (/^proxy-authorization:/i.test(line)) return false;
+    if (hasAuthUser && /^proxy-authorization:/i.test(line)) return false;
     if (!isConnect && /^(proxy-connection|connection|keep-alive):/i.test(line)) return false;
     return true;
   });
-  filteredHeaders.push(authHeader);
+  if (hasAuthUser) {
+    const authHeader = 'Proxy-Authorization: Basic ' + Buffer.from(`${safeUser}:${safePass}`, 'utf8').toString('base64');
+    filteredHeaders.push(authHeader);
+  }
   if (!isConnect) {
     filteredHeaders.push('Proxy-Connection: close');
     filteredHeaders.push('Connection: close');

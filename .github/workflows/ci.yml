@@ -32,6 +32,11 @@ jobs:
           node -c src/main/chrome-launcher.js
           node -c src/main/profile-helper.js
           node -c src/main/geo-lookup.js
+          node -c src/main/ext-installer.js
+          node -c src/main/cookie-manager.js
+          node -c src/main/warmup-runner.js
+          node -c scripts/download_engine.js
+          node -c scripts/package_chromium_core.js
           python3 -B -m py_compile warmup_robot.py cookie_manager.py ext_installer.py
 
       - name: Run Unit, i18n & Fingerprint Tests

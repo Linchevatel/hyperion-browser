@@ -444,6 +444,21 @@
             </div>
           </div>
 
+          <div class="settings-card" id="settings-chrome-card">
+            <h3 style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+              <span data-i18n="settings.chromeEngineTitle">Ядро браузера (Chromium)</span>
+              <span id="settings-chrome-status-badge" class="badge" style="padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--border-color);" data-i18n="status.checking">Проверка...</span>
+            </h3>
+            <div class="settings-field">
+              <span data-i18n="settings.chromePathLabel">Путь к исполняемому файлу:</span>
+              <div id="settings-engine-path" class="mono-badge" style="word-break: break-all;">...</div>
+            </div>
+            <div class="settings-actions-row" style="flex-wrap: wrap;">
+              <button type="button" class="btn btn-secondary" id="btn-select-chrome-bin" data-i18n="settings.selectChromeBtn">Указать путь к Chrome...</button>
+              <button type="button" class="btn btn-secondary" id="btn-rescan-chrome-bin" data-i18n="settings.rescanChromeBtn">Найти автоматически</button>
+            </div>
+          </div>
+
           <div class="settings-card" id="settings-update-card">
             <h3 data-i18n="settings.updateTitle">Обновление программы</h3>
             <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px;">

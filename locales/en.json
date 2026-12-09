@@ -46,7 +46,10 @@
     "filterExecutables": "Executable files"
   },
   "status": {
+    "checking": "Checking...",
     "detected": "Detected",
+    "detectedPatched": "Patched Chromium (C++)",
+    "detectedJsFallback": "Bundled Chromium (JS Antidetect)",
     "notFound": "Not found",
     "notDefined": "Not specified",
     "chromeMissing": "Chrome binary missing",
@@ -232,6 +235,8 @@
   },
   "settings": {
     "browserCoreNotFound": "Browser core not found. Check installation or update the application.",
+    "chromePathUpdated": "Chrome executable path updated",
+    "chromeRescanned": "Browser engine detected automatically",
     "saved": "Settings saved",
     "cacheCleared": "Cache successfully cleared for {count} profiles.",
     "backupSaved": "Backup saved to file: {path}",
@@ -259,7 +264,11 @@
     "sizeInfo": "0 MB / 0 MB",
     "speedInfo": "0 MB/s",
     "langTitle": "Interface language",
-    "langLabel": "Application interface language:"
+    "langLabel": "Application interface language:",
+    "chromeEngineTitle": "Browser engine (Chromium)",
+    "chromePathLabel": "Executable path:",
+    "selectChromeBtn": "Select Chrome path...",
+    "rescanChromeBtn": "Auto-detect"
   },
   "bulk": {
     "startError": "Bulk start error",
@@ -556,6 +565,7 @@
     "profileRunningBeforeImportCookies": "Profile is currently running. Stop it before importing cookies.",
     "warmupAlreadyRunning": "Cookie warm-up is already running for this profile.",
     "noValidUrls": "No valid http/https URLs provided",
+    "cookiesMustBeArray": "JSON must be an array of cookies",
     "unknownError": "Unknown error"
   },
   "export": {

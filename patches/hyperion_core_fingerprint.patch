@@ -2,21 +2,26 @@ diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedd
 index 8332938..1811a38 100644
 --- a/components/embedder_support/user_agent_utils.cc
 +++ b/components/embedder_support/user_agent_utils.cc
-@@ -570,6 +570,13 @@ bool GetMobileBitForUAMetadata() {
+@@ -570,6 +570,18 @@ bool GetMobileBitForUAMetadata() {
  }
  
  std::string GetPlatformVersion() {
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("fingerprint-ch-platform-version")) {
++    return cmd->GetSwitchValueASCII("fingerprint-ch-platform-version");
++  }
 +  if (cmd && cmd->HasSwitch("fingerprint-platform")) {
 +    std::string p = cmd->GetSwitchValueASCII("fingerprint-platform");
 +    if (p.find("Win") != std::string::npos) return "15.0.0";
 +    if (p.find("Mac") != std::string::npos) return "14.5.0";
 +    if (p.find("arm") != std::string::npos || p.find("Android") != std::string::npos) return "14.0.0";
++    if (p.find("iPhone") != std::string::npos || p.find("iPad") != std::string::npos) return "17.5.0";
++    return "6.8.0";
 +  }
  #if BUILDFLAG(IS_ANDROID)
    // For Android XR or desktop form factors, report a non-empty platform
    // version when kAndroidDesktopUAPlatform is enabled to follow the spec:
-@@ -601,6 +608,15 @@ std::string GetPlatformVersion() {
+@@ -601,6 +613,15 @@ std::string GetPlatformVersion() {
  }
  
  std::string GetPlatformForUAMetadata() {
@@ -32,11 +37,85 @@ index 8332938..1811a38 100644
  #if BUILDFLAG(IS_ANDROID)
    if (base::android::device_info::is_desktop() ||
        base::android::device_info::is_xr()) {
+@@ -646,10 +667,16 @@ blink::UserAgentMetadata GetUserAgentMetadata(bool only_low_entropy_ch) {
+   // Notes: Sending low entropy hints with empty values may cause requests being
+   // blocked by web application firewall software, etc.
+   std::optional<std::string> custom_ua = GetUserAgentFromCommandLine();
+-  if (custom_ua.has_value()) {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  bool has_fp_ch = cmd && (cmd->HasSwitch("fingerprint-platform") ||
++                           cmd->HasSwitch("fingerprint-ch-arch") ||
++                           cmd->HasSwitch("fingerprint-ch-platform-version") ||
++                           cmd->HasSwitch("fingerprint-ch-bitness") ||
++                           cmd->HasSwitch("fingerprint-ch-model"));
++  if (custom_ua.has_value() && !has_fp_ch) {
+     return base::FeatureList::IsEnabled(blink::features::kUACHOverrideBlank)
+                ? blink::UserAgentMetadata()
+                : metadata;
+   }
+ 
+   if (only_low_entropy_ch) {
+@@ -664,7 +691,7 @@ blink::UserAgentMetadata GetUserAgentMetadata(bool only_low_entropy_ch) {
+   metadata.model = BuildModelInfo();
+   metadata.form_factors = GetFormFactorsClientHint(metadata, metadata.mobile);
+   metadata.bitness = GetCpuBitness();
+-  metadata.wow64 = IsWoW64();
++  metadata.wow64 = has_fp_ch ? false : IsWoW64();
+   metadata.platform_version = GetPlatformVersion();
+   return metadata;
+ }
+@@ -691,6 +718,21 @@ std::string GetUnifiedPlatformForTesting() {
+ // Return the CPU architecture in Windows/Mac/POSIX/Fuchsia and the empty string
+ // on Android or if unknown.
+ std::string GetCpuArchitecture() {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("fingerprint-ch-arch")) {
++    return cmd->GetSwitchValueASCII("fingerprint-ch-arch");
++  }
++  if (cmd && cmd->HasSwitch("fingerprint-platform")) {
++    std::string p = cmd->GetSwitchValueASCII("fingerprint-platform");
++    if (p.find("Mac") != std::string::npos ||
++        p.find("arm") != std::string::npos ||
++        p.find("Android") != std::string::npos ||
++        p.find("iPhone") != std::string::npos ||
++        p.find("iPad") != std::string::npos) {
++      return "arm";
++    }
++    return "x86";
++  }
+ #if BUILDFLAG(IS_WIN)
+   base::win::OSInfo::WindowsArchitecture windows_architecture =
+       base::win::OSInfo::GetInstance()->GetArchitecture();
+@@ -743,6 +785,13 @@ std::string GetCpuArchitecture() {
+ // Return the CPU bitness in Windows/Mac/POSIX/Fuchsia and the empty string
+ // on Android.
+ std::string GetCpuBitness() {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("fingerprint-ch-bitness")) {
++    return cmd->GetSwitchValueASCII("fingerprint-ch-bitness");
++  }
++  if (cmd && cmd->HasSwitch("fingerprint-platform")) {
++    return "64";
++  }
+ #if BUILDFLAG(IS_WIN)
+   return (base::win::OSInfo::GetInstance()->GetArchitecture() ==
+           base::win::OSInfo::X86_ARCHITECTURE)
+@@ -807,6 +856,10 @@ std::string BuildUnifiedPlatformUserAgentFromProduct(
+ }
+ 
+ std::string BuildModelInfo() {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("fingerprint-ch-model")) {
++    return cmd->GetSwitchValueASCII("fingerprint-ch-model");
++  }
+ #if BUILDFLAG(IS_ANDROID)
+   // Model information is not exposed on Android desktop unless
+   // kAndroidDesktopUAModel is enabled.
 diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
 index 232d1c2..dc2bf3e 100644
 --- a/content/browser/renderer_host/render_process_host_impl.cc
 +++ b/content/browser/renderer_host/render_process_host_impl.cc
-@@ -4089,6 +4089,18 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+@@ -4089,6 +4089,25 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
  #endif
    };
    renderer_cmd->CopySwitchesFrom(browser_cmd, kSwitchNames);
@@ -50,6 +129,13 @@ index 232d1c2..dc2bf3e 100644
 +      "fingerprint-audio-seed",
 +      "fingerprint-screen-width",
 +      "fingerprint-screen-height",
++      "fingerprint-screen-avail-width",
++      "fingerprint-screen-avail-height",
++      "fingerprint-color-depth",
++      "fingerprint-ch-platform-version",
++      "fingerprint-ch-arch",
++      "fingerprint-ch-bitness",
++      "fingerprint-ch-model",
 +  };
 +  renderer_cmd->CopySwitchesFrom(browser_cmd, kHyperionSwitches);
  
@@ -219,26 +305,29 @@ index d75832c..db36a59 100644
    if (GetExecutionContext()) {
      return is_mobile_;
    }
-@@ -105,6 +111,18 @@ const HeapVector<Member<NavigatorUABrandVersion>>& NavigatorUAData::brands()
+@@ -105,6 +111,21 @@ const HeapVector<Member<NavigatorUABrandVersion>>& NavigatorUAData::brands()
  }
  
  const String& NavigatorUAData::platform() const {
 +  // [Hyperion Antidetect Patch]
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
 +  if (cmd && cmd->HasSwitch("fingerprint-platform")) {
-+    static String s_platform;
 +    std::string p = cmd->GetSwitchValueASCII("fingerprint-platform");
-+    if (p.find("Win") != std::string::npos) s_platform = "Windows";
-+    else if (p.find("Mac") != std::string::npos) s_platform = "macOS";
-+    else if (p.find("arm") != std::string::npos || p.find("Android") != std::string::npos) s_platform = "Android";
-+    else if (p.find("iPhone") != std::string::npos || p.find("iPad") != std::string::npos) s_platform = "iOS";
-+    else s_platform = "Linux";
-+    return s_platform;
++    const char* mapped = "Linux";
++    if (p.find("Win") != std::string::npos) mapped = "Windows";
++    else if (p.find("Mac") != std::string::npos) mapped = "macOS";
++    else if (p.find("arm") != std::string::npos || p.find("Android") != std::string::npos) mapped = "Android";
++    else if (p.find("iPhone") != std::string::npos || p.find("iPad") != std::string::npos) mapped = "iOS";
++    String& mut_platform = const_cast<NavigatorUAData*>(this)->platform_;
++    if (mut_platform != mapped) {
++      mut_platform = String::FromUtf8(mapped);
++    }
++    return mut_platform;
 +  }
    if (GetExecutionContext()) {
      return platform_;
    }
-@@ -143,23 +161,30 @@ ScriptPromise<UADataValues> NavigatorUAData::getHighEntropyValues(
+@@ -143,27 +164,53 @@ ScriptPromise<UADataValues> NavigatorUAData::getHighEntropyValues(
    // convenience.
  
    values->setBrands(brand_set_);
@@ -250,30 +339,55 @@ index d75832c..db36a59 100644
    // If the "ch-ua-high-entropy-values" permission policy is enabled for a
    // document, add high-entropy client hints to values (if requested)
    if (AllowedToCollectHighEntropyValues(execution_context)) {
++    auto* cmd = base::CommandLine::ForCurrentProcess();
 +    const String& current_plat = platform();
      for (const String& hint : hints) {
        if (hint == "platformVersion") {
 -        values->setPlatformVersion(platform_version_);
-+        if (current_plat == "Windows") values->setPlatformVersion("15.0.0");
++        if (cmd && cmd->HasSwitch("fingerprint-ch-platform-version")) {
++          values->setPlatformVersion(String::FromUtf8(cmd->GetSwitchValueASCII("fingerprint-ch-platform-version")));
++        } else if (current_plat == "Windows") values->setPlatformVersion("15.0.0");
 +        else if (current_plat == "macOS") values->setPlatformVersion("14.5.0");
 +        else if (current_plat == "Android") values->setPlatformVersion("14.0.0");
++        else if (current_plat == "iOS") values->setPlatformVersion("17.5.0");
++        else if (current_plat == "Linux") values->setPlatformVersion("6.8.0");
 +        else values->setPlatformVersion(platform_version_);
        } else if (hint == "architecture") {
 -        values->setArchitecture(architecture_);
-+        if (current_plat == "Windows") values->setArchitecture("x86");
++        if (cmd && cmd->HasSwitch("fingerprint-ch-arch")) {
++          values->setArchitecture(String::FromUtf8(cmd->GetSwitchValueASCII("fingerprint-ch-arch")));
++        } else if (current_plat == "Windows") values->setArchitecture("x86");
 +        else if (current_plat == "macOS") values->setArchitecture("arm");
 +        else if (current_plat == "Android") values->setArchitecture("arm");
++        else if (current_plat == "iOS") values->setArchitecture("arm");
++        else if (current_plat == "Linux") values->setArchitecture("x86");
 +        else values->setArchitecture(architecture_);
        } else if (hint == "model") {
-         values->setModel(model_);
+-        values->setModel(model_);
++        if (cmd && cmd->HasSwitch("fingerprint-ch-model")) {
++          values->setModel(String::FromUtf8(cmd->GetSwitchValueASCII("fingerprint-ch-model")));
++        } else {
++          values->setModel(model_);
++        }
        } else if (hint == "uaFullVersion") {
          values->setUaFullVersion(ua_full_version_);
        } else if (hint == "bitness") {
 -        values->setBitness(bitness_);
-+        values->setBitness("64");
++        if (cmd && cmd->HasSwitch("fingerprint-ch-bitness")) {
++          values->setBitness(String::FromUtf8(cmd->GetSwitchValueASCII("fingerprint-ch-bitness")));
++        } else {
++          values->setBitness("64");
++        }
        } else if (hint == "fullVersionList") {
          values->setFullVersionList(full_version_list_);
        } else if (hint == "wow64") {
+-        values->setWow64(is_wow64_);
++        bool has_fp = cmd && (cmd->HasSwitch("fingerprint-platform") ||
++                              cmd->HasSwitch("fingerprint-ch-arch"));
++        values->setWow64(has_fp ? false : is_wow64_);
+       } else if (hint == "formFactors") {
+         values->setFormFactors(form_factors_);
+       }
 diff --git a/third_party/blink/renderer/core/frame/screen.cc b/third_party/blink/renderer/core/frame/screen.cc
 index ed50289..588edc4 100644
 --- a/third_party/blink/renderer/core/frame/screen.cc
@@ -287,7 +401,7 @@ index ed50289..588edc4 100644
  
  #include "base/numerics/safe_conversions.h"
  #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
-@@ -88,12 +90,22 @@ bool Screen::AreWebExposedScreenPropertiesEqual(
+@@ -88,18 +90,35 @@ bool Screen::AreWebExposedScreenPropertiesEqual(
  }
  
  int Screen::height() const {
@@ -310,11 +424,28 @@ index ed50289..588edc4 100644
    if (!DomWindow())
      return 0;
    return GetRect(/*available=*/false).width();
-@@ -131,12 +143,22 @@ int Screen::availTop() const {
+ }
+ 
+ unsigned Screen::colorDepth() const {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("fingerprint-color-depth")) {
++    int d = 0;
++    if (base::StringToInt(cmd->GetSwitchValueASCII("fingerprint-color-depth"), &d) && d > 0) {
++      return static_cast<unsigned>(d);
++    }
++  }
+   // "If the user agent does not know the color depth or does not want to
+   // return it for privacy considerations, it should return 24."
+   //
+@@ -131,12 +150,30 @@ int Screen::availTop() const {
  }
  
  int Screen::availHeight() const {
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("fingerprint-screen-avail-height")) {
++    int ah = 0;
++    if (base::StringToInt(cmd->GetSwitchValueASCII("fingerprint-screen-avail-height"), &ah) && ah > 0) return ah;
++  }
 +  if (cmd && cmd->HasSwitch("fingerprint-screen-height")) {
 +    int h = 0;
 +    if (base::StringToInt(cmd->GetSwitchValueASCII("fingerprint-screen-height"), &h) && h > 0) return h - 40;
@@ -326,6 +457,10 @@ index ed50289..588edc4 100644
  
  int Screen::availWidth() const {
 +  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("fingerprint-screen-avail-width")) {
++    int aw = 0;
++    if (base::StringToInt(cmd->GetSwitchValueASCII("fingerprint-screen-avail-width"), &aw) && aw > 0) return aw;
++  }
 +  if (cmd && cmd->HasSwitch("fingerprint-screen-width")) {
 +    int w = 0;
 +    if (base::StringToInt(cmd->GetSwitchValueASCII("fingerprint-screen-width"), &w) && w > 0) return w;

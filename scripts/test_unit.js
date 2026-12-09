@@ -29,11 +29,17 @@ const {
   setupProfileFontConfig,
   buildChromeArgs,
   clearProfileCaches,
-  gracefulTerminateProcess
+  gracefulTerminateProcess,
+  isVirtualOrSoftwareDisplayAdapter,
+  shouldUseSoftwareWebglFallback
 } = require(path.join(ROOT, 'src', 'main', 'chrome-launcher.js'));
 
 const updater = require(path.join(ROOT, 'updater.js'));
 const fpMod = require(path.join(ROOT, 'fingerprint.js'));
+const extInstaller = require(path.join(ROOT, 'src', 'main', 'ext-installer.js'));
+const cookieManager = require(path.join(ROOT, 'src', 'main', 'cookie-manager.js'));
+const warmupRunner = require(path.join(ROOT, 'src', 'main', 'warmup-runner.js'));
+const downloadEngine = require(path.join(ROOT, 'scripts', 'download_engine.js'));
 
 const tests = [];
 function test(name, fn) {
@@ -630,6 +636,12 @@ test('socks5-bridge: injectHttpProxyAuth & createHttpAuthBridge preemptively inj
   assert.ok(injStr.includes('Proxy-Authorization: Basic ' + Buffer.from('u1:p1').toString('base64')));
   assert.ok(injStr.endsWith('\r\n\r\nTLS'));
 
+  const injNoUser = injectHttpProxyAuth(
+    Buffer.from('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nTLS'),
+    '', ''
+  );
+  assert.strictEqual(/Proxy-Authorization:/i.test(injNoUser.payload.toString('utf8')), false);
+
   let seenAuth = '';
   const mockHttpProxy = net.createServer((sock) => {
     let buf = '';
@@ -1097,6 +1109,962 @@ test('frontend CSP & hygiene: no inline handlers or native alert() calls', () =>
   const appJs = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
   assert.strictEqual(/\balert\s*\(/.test(appJs), false, 'Native alert() found in app.js');
   assert.strictEqual(/\son(?:click|change)=["']/i.test(appJs), false, 'Inline onclick/onchange template found in app.js');
+});
+
+// =========================================================================
+// 6. PURE-NODE MODULES & WINDOWS OUT-OF-THE-BOX COMPATIBILITY TESTS
+// =========================================================================
+function buildTestZip(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+
+  for (const { name, data, deflate = false } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const rawBuf = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
+    const method = deflate ? 8 : 0;
+    const compBuf = deflate ? require('zlib').deflateRawSync(rawBuf) : rawBuf;
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(compBuf.length, 18);
+    local.writeUInt32LE(rawBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, 30);
+
+    const cd = Buffer.alloc(46 + nameBuf.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt32LE(compBuf.length, 20);
+    cd.writeUInt32LE(rawBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    nameBuf.copy(cd, 46);
+
+    localParts.push(local, compBuf);
+    cdParts.push(cd);
+    offset += local.length + compBuf.length;
+  }
+
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+test('ext-installer.js: extracts CRX3 (stored + deflated + __MSG_*__ locale) & blocks zip-slip', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hyp-unit-ext-'));
+  try {
+    const zipBuf = buildTestZip([
+      {
+        name: 'manifest.json',
+        data: JSON.stringify({ name: '__MSG_extName__', version: '2.4.1', manifest_version: 3 }),
+        deflate: true
+      },
+      {
+        name: '_locales/en/messages.json',
+        data: JSON.stringify({ extName: { message: 'Hyperion Test Ext' } }),
+        deflate: false
+      }
+    ]);
+    const crxHeader = Buffer.from('Cr24\x03\x00\x00\x00\x00\x00\x00\x00', 'binary');
+    const crxBuf = Buffer.concat([crxHeader, zipBuf]);
+
+    const outDir = path.join(tmpDir, 'ok_ext');
+    const res = extInstaller.extractCrxBuffer(crxBuf, outDir, 'abcdefghijklmnopabcdefghijklmnop');
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.name, 'Hyperion Test Ext');
+    assert.strictEqual(res.version, '2.4.1');
+    assert.ok(fs.existsSync(path.join(outDir, 'manifest.json')));
+
+    // Zip-slip guard
+    const evilZip = buildTestZip([{ name: '../escaped.txt', data: 'evil' }]);
+    const evilRes = extInstaller.extractCrxBuffer(evilZip, path.join(tmpDir, 'evil_ext'), 'evil');
+    assert.strictEqual(evilRes.success, false);
+    assert.strictEqual(evilRes.error_code, 'extract_error');
+
+    // Empty / invalid CRX codes
+    assert.strictEqual(extInstaller.extractCrxBuffer(Buffer.alloc(0), outDir).error_code, 'mv2_deprecated');
+    assert.strictEqual(extInstaller.extractCrxBuffer(Buffer.from('not-a-crx'), outDir).error_code, 'invalid_crx');
+
+    // installExtension HTTP error mapping
+    const r404 = await extInstaller.installExtension('id1', outDir, {
+      maxAttempts: 1,
+      downloadFn: async () => { const e = new Error('Not Found'); e.httpStatus = 404; throw e; }
+    });
+    assert.strictEqual(r404.error_code, 'not_found');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('cookie-manager.js: node:sqlite v24 roundtrip, WAL snapshot export, Linux v10 & Windows DPAPI+AES-GCM', () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hyp-unit-cm-'));
+  try {
+    const dbPath = path.join(tmpDir, 'UserData', 'Default', 'Cookies');
+    const importedCount = cookieManager.importCookies(dbPath, [
+      { domain: '.example.org', name: 'sid', value: 'v1', path: '/', expirationDate: 1900000000, secure: true, httpOnly: true, sameSite: 'strict' }
+    ]);
+    assert.strictEqual(importedCount, 1);
+
+    // Enable WAL and add Linux v10 + Windows AES-256-GCM rows (both with SHA256(host_key) prefix)
+    const linuxKey = crypto.pbkdf2Sync('peanuts', 'saltysalt', 1, 16, 'sha1');
+    const linuxCipher = crypto.createCipheriv('aes-128-cbc', linuxKey, Buffer.alloc(16, 0x20));
+    const linuxPlain = Buffer.concat([crypto.createHash('sha256').update('lin.test').digest(), Buffer.from('lin_secret', 'utf8')]);
+    const linuxBlob = Buffer.concat([Buffer.from('v10'), linuxCipher.update(linuxPlain), linuxCipher.final()]);
+
+    const winMasterKey = crypto.randomBytes(32);
+    const nonce = crypto.randomBytes(12);
+    const gcmCipher = crypto.createCipheriv('aes-256-gcm', winMasterKey, nonce);
+    const winPlain = Buffer.concat([crypto.createHash('sha256').update('win.test').digest(), Buffer.from('win_secret', 'utf8')]);
+    const winEnc = Buffer.concat([gcmCipher.update(winPlain), gcmCipher.final()]);
+    const winTag = gcmCipher.getAuthTag();
+    const winBlob = Buffer.concat([Buffer.from('v10'), nonce, winEnc, winTag]);
+
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('PRAGMA journal_mode = WAL');
+      db.prepare("INSERT INTO cookies (creation_utc, host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc, has_expires, is_persistent, priority, samesite) VALUES (1,'lin.test','lck','',?, '/',1,0,0,1,1,1,1,1)").run(linuxBlob);
+      db.prepare("INSERT INTO cookies (creation_utc, host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc, has_expires, is_persistent, priority, samesite) VALUES (1,'win.test','wck','',?, '/',1,1,1,1,1,1,1,0)").run(winBlob);
+    } finally {
+      // Keep WAL changes intact and export via snapshot copy
+      db.close();
+    }
+
+    const linExport = cookieManager.exportCookies(dbPath, { platform: 'linux' });
+    assert.strictEqual(linExport.find(c => c.name === 'sid').sameSite, 'strict');
+    assert.strictEqual(linExport.find(c => c.name === 'sid').expirationDate, 1900000000);
+    assert.strictEqual(linExport.find(c => c.name === 'lck').value, 'lin_secret');
+
+    const localStatePath = path.join(tmpDir, 'UserData', 'Local State');
+    const fakeDpapiBlob = Buffer.concat([Buffer.from('DPAPI'), Buffer.from('ENC_KEY_PAYLOAD')]);
+    fs.writeFileSync(localStatePath, JSON.stringify({ os_crypt: { encrypted_key: fakeDpapiBlob.toString('base64') } }));
+
+    const winExport = cookieManager.exportCookies(dbPath, {
+      platform: 'win32',
+      localStatePath,
+      dpapiDecryptFn: (raw) => {
+        assert.strictEqual(raw.toString('utf8'), 'ENC_KEY_PAYLOAD');
+        return winMasterKey;
+      }
+    });
+    assert.strictEqual(winExport.find(c => c.name === 'wck').value, 'win_secret');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('warmup-runner.js: CDP WebSocket session navigates URLs and handles AbortSignal', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hyp-unit-cdpw-'));
+  try {
+    const fakeChrome = path.join(tmpDir, 'fake_cdp_chrome.js');
+    const visitedLog = path.join(tmpDir, 'visited.json');
+    fs.writeFileSync(fakeChrome, `
+      const http = require('http');
+      const crypto = require('crypto');
+      const fs = require('fs');
+      const path = require('path');
+
+      const args = process.argv.slice(2);
+      const udArg = args.find(a => a.startsWith('--user-data-dir='));
+      const profDir = udArg.slice('--user-data-dir='.length);
+      const visited = [];
+
+      function sendWsText(sock, text) {
+        const payload = Buffer.from(text, 'utf8');
+        const len = payload.length;
+        const header = len < 126
+          ? Buffer.from([0x81, len])
+          : Buffer.from([0x81, 126, (len >> 8) & 0xff, len & 0xff]);
+        sock.write(Buffer.concat([header, payload]));
+      }
+
+      const srv = http.createServer();
+      srv.on('upgrade', (req, sock) => {
+        const key = req.headers['sec-websocket-key'];
+        const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+        sock.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: ' + accept + '\\r\\n\\r\\n');
+        let buf = Buffer.alloc(0);
+        sock.on('data', (chunk) => {
+          buf = Buffer.concat([buf, chunk]);
+          while (buf.length >= 2) {
+            const masked = (buf[1] & 0x80) !== 0;
+            let plen = buf[1] & 0x7f;
+            let off = 2;
+            if (plen === 126) { if (buf.length < 4) return; plen = buf.readUInt16BE(2); off = 4; }
+            const need = off + (masked ? 4 : 0) + plen;
+            if (buf.length < need) return;
+            let payload = buf.subarray(off + (masked ? 4 : 0), need);
+            if (masked) {
+              const mask = buf.subarray(off, off + 4);
+              const dec = Buffer.alloc(plen);
+              for (let i = 0; i < plen; i++) dec[i] = payload[i] ^ mask[i % 4];
+              payload = dec;
+            }
+            buf = buf.subarray(need);
+            if (payload.length === 0) continue;
+            let msg;
+            try { msg = JSON.parse(payload.toString('utf8')); } catch (e) { continue; }
+            if (msg.method === 'Target.createTarget') {
+              sendWsText(sock, JSON.stringify({ id: msg.id, result: { targetId: 't1' } }));
+            } else if (msg.method === 'Target.attachToTarget') {
+              sendWsText(sock, JSON.stringify({ id: msg.id, result: { sessionId: 's1' } }));
+            } else if (msg.method === 'Page.navigate') {
+              visited.push(msg.params.url);
+              sendWsText(sock, JSON.stringify({ id: msg.id, result: { frameId: 'f1' } }));
+            } else if (msg.method === 'Browser.close') {
+              fs.writeFileSync(${JSON.stringify(visitedLog)}, JSON.stringify(visited));
+              sendWsText(sock, JSON.stringify({ id: msg.id, result: {} }));
+              setTimeout(() => process.exit(0), 20);
+            } else {
+              sendWsText(sock, JSON.stringify({ id: msg.id, result: {} }));
+            }
+          }
+        });
+      });
+
+      srv.listen(0, '127.0.0.1', () => {
+        const port = srv.address().port;
+        fs.writeFileSync(path.join(profDir, 'DevToolsActivePort'), port + '\\n/devtools/browser/test\\n');
+      });
+    `);
+
+    // Helper script or ELECTRON_RUN_AS_NODE? Notice runWarmupSession spawns chromeBin directly.
+    // On Unix we use a tiny sh/node launcher; cross-platform safe via node executable wrapper if needed:
+    const prof1 = path.join(tmpDir, 'prof1');
+    const launcher1 = path.join(tmpDir, process.platform === 'win32' ? 'fake.cmd' : 'fake.sh');
+    if (process.platform === 'win32') {
+      fs.writeFileSync(launcher1, `@echo off\r\n"${process.execPath}" "${fakeChrome}" %*\r\n`);
+    } else {
+      fs.writeFileSync(launcher1, `#!/usr/bin/env sh\nexec "${process.execPath}" "${fakeChrome}" "$@"\n`, { mode: 0o755 });
+    }
+
+    const progress = [];
+    const res = await warmupRunner.runWarmupSession({
+      chromeBin: launcher1,
+      profileDir: prof1,
+      urls: ['https://example.com', 'https://wikipedia.org'],
+      visitDurationMs: 25,
+      cdpWaitTimeoutMs: 4000,
+      onProgress: (p) => progress.push(p)
+    });
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.visited, 2);
+    assert.strictEqual(progress.length, 2);
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(visitedLog, 'utf8')), ['https://example.com', 'https://wikipedia.org']);
+
+    // AbortSignal cancels cleanly
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 80);
+    const prof2 = path.join(tmpDir, 'prof2');
+    const resAbort = await warmupRunner.runWarmupSession({
+      chromeBin: launcher1,
+      profileDir: prof2,
+      urls: ['https://example.com', 'https://wikipedia.org'],
+      visitDurationMs: 2000,
+      cdpWaitTimeoutMs: 4000,
+      signal: ac.signal
+    });
+    assert.strictEqual(resAbort.success, false);
+    assert.strictEqual(resAbort.cancelled, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('chrome-launcher.js: Windows enginePatched=false, 28k cmd limit & taskkill/PowerShell cleanup', async () => {
+  const winFp = fpMod.generateFingerprint('windows', 'win-cmd-limit', '158');
+  const unpatchedArgs = buildChromeArgs({
+    profile: { os: 'windows', start_urls: ['https://example.com'] },
+    profileDir: 'C:\\Users\\test\\profile_1',
+    fp: winFp,
+    webglPresetsDir: path.join(ROOT, 'data', 'webgl_presets'),
+    enginePatched: false,
+    hostPlatform: 'win32'
+  });
+  assert.strictEqual(unpatchedArgs.some(a => a.startsWith('--fingerprint-webgl-preset-b64=')), false);
+
+  // Near 32k CreateProcessW command line limit on Windows -> omit huge WebGL preset b64
+  const hugeFp = { ...winFp, user_agent: 'A'.repeat(29000) };
+  const hugeArgs = buildChromeArgs({
+    profile: { os: 'windows', start_urls: ['https://example.com'] },
+    profileDir: 'C:\\Users\\test\\profile_2',
+    fp: hugeFp,
+    webglPresetsDir: path.join(ROOT, 'data', 'webgl_presets'),
+    enginePatched: true,
+    hostPlatform: 'win32'
+  });
+  assert.strictEqual(hugeArgs.some(a => a.startsWith('--fingerprint-webgl-preset-b64=')), false);
+
+  // Windows gracefulTerminateProcess uses taskkill /T then /T /F and PowerShell HYP_PROF_DIR fallback
+  const { EventEmitter } = require('events');
+  const hungProc = new EventEmitter();
+  hungProc.pid = 424242;
+  hungProc.exitCode = null;
+  hungProc.signalCode = null;
+  hungProc.kill = () => {};
+
+  const cmds = [];
+  await gracefulTerminateProcess(hungProc, {
+    profileId: 'win1',
+    profileDir: 'C:\\Temp\\profile_win1',
+    graceMs: 40,
+    hostPlatform: 'win32',
+    execFileFn: async (bin, args, opts) => {
+      cmds.push({ bin, args, envProfDir: opts?.env?.HYP_PROF_DIR });
+      return { stdout: '', stderr: '' };
+    }
+  });
+  assert.ok(cmds.some(c => c.bin === 'taskkill' && c.args.includes('/T') && !c.args.includes('/F')));
+  assert.ok(cmds.some(c => c.bin === 'taskkill' && c.args.includes('/T') && c.args.includes('/F')));
+  assert.ok(cmds.some(c => c.bin === 'powershell.exe' && c.envProfDir === 'C:\\Temp\\profile_win1'));
+});
+
+test('profile-helper.js: cross-OS MediaDevices, DST-accurate Timezone & unpatched JS fallback', async () => {
+  const vm = require('vm');
+  const { buildProfileHelperFiles } = require(path.join(ROOT, 'src', 'main', 'profile-helper.js'));
+  const fp = fpMod.generateFingerprint('macos', 'helper-fallback-seed', '158', {
+    timezone: 'America/New_York',
+    webgl: {
+      unmasked_vendor: 'Google Inc. (Apple)',
+      unmasked_renderer: 'ANGLE (Apple, Apple M2 Pro, OpenGL 4.1)',
+      preset: 'windows_generic_angle'
+    }
+  });
+  const presetData = JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'webgl_presets', 'windows_generic_angle.json'), 'utf8'));
+
+  const files = buildProfileHelperFiles({
+    os: 'macos',
+    profileId: 'mac-prof-1',
+    hostPlatform: 'win32', // cross-OS: Windows host spoofing macOS
+    timezone: 'America/New_York',
+    enginePatched: false,
+    fp,
+    webglPresetData: presetData
+  });
+
+  function FakeNavigator() {}
+  function FakeScreen() {}
+  function FakeWebGL() {}
+  function FakeWebGL2() {}
+  function FakeShaderPrec() {}
+  function FakeCanvasCtx2D() {}
+  function FakeAudioBuffer() {}
+
+  FakeWebGL.prototype.getParameter = (p) => {
+    if (p === 3379) return 4096;
+    if (p === 3386) return new Int32Array([4096, 4096]);
+    if (p === 33901) return new Float32Array([1, 512]);
+    return null;
+  };
+  FakeWebGL.prototype.getSupportedExtensions = () => ['WEBGL_debug_renderer_info', 'EXT_fake_blocked_ext'];
+  FakeWebGL.prototype.getExtension = (n) => ({ name: n });
+  FakeWebGL.prototype.getShaderPrecisionFormat = () => {
+    const o = Object.create(FakeShaderPrec.prototype);
+    o.rangeMin = 15;
+    o.rangeMax = 15;
+    o.precision = 10;
+    return o;
+  };
+  FakeWebGL2.prototype.getParameter = FakeWebGL.prototype.getParameter;
+  FakeWebGL2.prototype.getSupportedExtensions = () => ['WEBGL_debug_renderer_info', 'EXT_fake_blocked_ext'];
+  FakeWebGL2.prototype.getExtension = (n) => ({ name: n });
+  FakeWebGL2.prototype.getShaderPrecisionFormat = FakeWebGL.prototype.getShaderPrecisionFormat;
+
+  FakeCanvasCtx2D.prototype.getImageData = () => ({
+    width: 4,
+    height: 4,
+    data: new Uint8ClampedArray(64).fill(200)
+  });
+  const audioBacking = new Float32Array([0.5, 0.5, 0.5, 0.5]);
+  FakeAudioBuffer.prototype.getChannelData = () => audioBacking;
+
+  const navInst = Object.create(FakeNavigator.prototype);
+  navInst.mediaDevices = {
+    enumerateDevices: async () => [{ deviceId: 'host', kind: 'audioinput', label: 'Microphone (Realtek Audio)', groupId: 'g1' }]
+  };
+  const scrInst = Object.create(FakeScreen.prototype);
+
+  const sandbox = {
+    Navigator: FakeNavigator,
+    Screen: FakeScreen,
+    WebGLRenderingContext: FakeWebGL,
+    WebGL2RenderingContext: FakeWebGL2,
+    WebGLShaderPrecisionFormat: FakeShaderPrec,
+    CanvasRenderingContext2D: FakeCanvasCtx2D,
+    AudioBuffer: FakeAudioBuffer,
+    navigator: navInst,
+    screen: scrInst
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(files.contentJs, sandbox);
+
+  // 1. Cross-OS MediaDevices & clean Function.prototype.toString masking (no own .toString property)
+  const devs = await sandbox.navigator.mediaDevices.enumerateDevices();
+  assert.ok(devs.some(d => d.label.includes('MacBook') || d.label.includes('FaceTime')));
+  assert.strictEqual(devs.some(d => d.label.includes('Realtek')), false);
+  assert.strictEqual(vm.runInContext("Function.prototype.toString.call(navigator.mediaDevices.enumerateDevices)", sandbox), 'function enumerateDevices() { [native code] }');
+  assert.strictEqual(vm.runInContext("Object.prototype.hasOwnProperty.call(navigator.mediaDevices.enumerateDevices, 'toString')", sandbox), false);
+
+  // 2. DST-accurate Timezone + consistent Date getters (Jan UTC-5: 12:00Z = 07:00, Jul UTC-4: 12:00Z = 08:00)
+  assert.strictEqual(vm.runInContext("new Date('2025-01-15T12:00:00Z').getTimezoneOffset()", sandbox), 300);
+  assert.strictEqual(vm.runInContext("new Date('2025-01-15T12:00:00Z').getHours()", sandbox), 7);
+  assert.strictEqual(vm.runInContext("new Date('2025-07-15T12:00:00Z').getTimezoneOffset()", sandbox), 240);
+  assert.strictEqual(vm.runInContext("new Date('2025-07-15T12:00:00Z').getHours()", sandbox), 8);
+  assert.strictEqual(vm.runInContext("new Date('2025-01-01T02:30:00Z').getFullYear()", sandbox), 2024);
+  assert.strictEqual(vm.runInContext("new Date('2025-01-01T02:30:00Z').getMonth()", sandbox), 11);
+  assert.strictEqual(vm.runInContext("new Date('2025-01-01T02:30:00Z').getDate()", sandbox), 31);
+  assert.strictEqual(vm.runInContext("new Date('2025-01-01T02:30:00Z').getDay()", sandbox), 2);
+  assert.strictEqual(vm.runInContext('new Intl.DateTimeFormat().resolvedOptions().timeZone', sandbox), 'America/New_York');
+
+  // 2b. Linux hostPlatform does NOT hook Date.prototype / Intl.DateTimeFormat (relies on native TZ env)
+  const linuxFiles = buildProfileHelperFiles({
+    os: 'windows',
+    profileId: 'lin-prof-1',
+    hostPlatform: 'linux',
+    timezone: 'America/New_York',
+    enginePatched: true
+  });
+  const linSandbox = { navigator: {}, window: null };
+  linSandbox.window = linSandbox;
+  vm.createContext(linSandbox);
+  const origTzFn = vm.runInContext('Date.prototype.getTimezoneOffset', linSandbox);
+  vm.runInContext(linuxFiles.contentJs, linSandbox);
+  assert.strictEqual(vm.runInContext('Date.prototype.getTimezoneOffset', linSandbox), origTzFn);
+
+  // 3. JS Antidetect Fallback
+  assert.strictEqual(sandbox.navigator.webdriver, false);
+  assert.strictEqual(sandbox.navigator.platform, 'MacIntel');
+  assert.strictEqual(sandbox.navigator.hardwareConcurrency, fp.hardware.concurrency);
+  assert.strictEqual(sandbox.navigator.deviceMemory, fp.hardware.device_memory);
+  const hev = await sandbox.navigator.userAgentData.getHighEntropyValues(['platformVersion', 'architecture']);
+  assert.strictEqual(hev.platform, 'macOS');
+  assert.strictEqual(hev.platformVersion, '14.5.0');
+
+  assert.strictEqual(sandbox.screen.width, fp.screen.width);
+  assert.strictEqual(sandbox.screen.availHeight, fp.screen.avail_height);
+
+  // 4. WebGL preset intvec/floatvec & flat shader_precision + instanceof WebGLShaderPrecisionFormat
+  const gl = Object.create(FakeWebGL.prototype);
+  assert.strictEqual(gl.getParameter(37445), 'Google Inc. (Apple)');
+  assert.strictEqual(gl.getParameter(37446), 'ANGLE (Apple, Apple M2 Pro, OpenGL 4.1)');
+  assert.strictEqual(gl.getExtension('EXT_fake_blocked_ext'), null);
+  const maxVp = gl.getParameter(3386);
+  const SandboxInt32Array = vm.runInContext('Int32Array', sandbox);
+  const SandboxFloat32Array = vm.runInContext('Float32Array', sandbox);
+  assert.ok(maxVp instanceof SandboxInt32Array, 'MAX_VIEWPORT_DIMS must be Int32Array for intvec preset');
+  assert.deepStrictEqual(Array.from(maxVp), [32767, 32767]);
+  const ptRange = gl.getParameter(33901);
+  assert.ok(ptRange instanceof SandboxFloat32Array, 'ALIASED_POINT_SIZE_RANGE must be Float32Array for floatvec preset');
+  assert.deepStrictEqual(Array.from(ptRange), [1, 1024]);
+  const prec = gl.getShaderPrecisionFormat(35632, 36336);
+  assert.ok(prec instanceof FakeShaderPrec, 'getShaderPrecisionFormat must keep WebGLShaderPrecisionFormat prototype');
+  assert.strictEqual(prec.rangeMin, 127);
+  assert.strictEqual(prec.rangeMax, 127);
+  assert.strictEqual(prec.precision, 23);
+
+  // Canvas & AudioBuffer deterministic noise (and AudioBuffer idempotent on repeat read)
+  const img = Object.create(FakeCanvasCtx2D.prototype).getImageData(0, 0, 4, 4);
+  assert.ok(img.data[0] >= 199 && img.data[0] <= 201);
+  const ab = Object.create(FakeAudioBuffer.prototype);
+  const firstRead = ab.getChannelData(0)[0];
+  const secondRead = ab.getChannelData(0)[0];
+  assert.notStrictEqual(firstRead, 0.5);
+  assert.strictEqual(firstRead, secondRead);
+});
+
+test('updater.js: selectUpdateAsset picks Windows NSIS vs Portable vs Linux AppImage cleanly', () => {
+  const assets = [
+    { name: 'Hyperion-Browser-1.0.27.AppImage', browser_download_url: 'https://github.com/a/Hyperion.AppImage' },
+    { name: 'Hyperion-Browser-Setup-1.0.27.exe', browser_download_url: 'https://github.com/a/Setup.exe' },
+    { name: 'Hyperion-Browser-Portable-1.0.27.exe', browser_download_url: 'https://github.com/a/Portable.exe' }
+  ];
+  assert.strictEqual(updater.selectUpdateAsset(assets, { isWin: true, isPortable: false }).name, 'Hyperion-Browser-Setup-1.0.27.exe');
+  assert.strictEqual(updater.selectUpdateAsset(assets, { isWin: true, isPortable: true }).name, 'Hyperion-Browser-Portable-1.0.27.exe');
+  assert.strictEqual(updater.selectUpdateAsset(assets, { isWin: false }).name, 'Hyperion-Browser-1.0.27.AppImage');
+  assert.strictEqual(updater.selectUpdateAsset([assets[0]], { isWin: true, isPortable: false }), null);
+});
+
+test('fingerprint.js: Windows default preset, macOS Silicon/Intel arch & screen overrides availHeight', () => {
+  const winFp = fpMod.generateFingerprint('windows', 'win-preset-test', '158');
+  assert.strictEqual(winFp.webgl.preset, 'windows_generic_angle');
+
+  const macArm = fpMod.generateFingerprint('macos', 'mac-arm-test', '158', {
+    webgl: { unmasked_renderer: 'ANGLE (Apple, Apple M3 Max, OpenGL 4.1)' }
+  });
+  assert.strictEqual(macArm.client_hints.architecture, 'arm');
+
+  const macIntel = fpMod.generateFingerprint('macos', 'mac-intel-test', '158', {
+    webgl: { unmasked_renderer: 'ANGLE (AMD, AMD Radeon Pro 5500M OpenGL Engine, OpenGL 4.1)' }
+  });
+  assert.strictEqual(macIntel.client_hints.architecture, 'x86');
+
+  const resized = fpMod.generateFingerprint('windows', 'resize-test', '158', {
+    screen: { width: 2560, height: 1440 }
+  });
+  assert.strictEqual(resized.screen.width, 2560);
+  assert.strictEqual(resized.screen.height, 1440);
+  assert.strictEqual(resized.screen.avail_width, 2560);
+  assert.strictEqual(resized.screen.avail_height, 1400);
+});
+
+test('download_engine.js: scans across chromium-core-* releases for platform asset', async () => {
+  const mockReleases = [
+    {
+      tag_name: 'chromium-core-159',
+      draft: false,
+      assets: [{ name: 'chromium-159-linux-x64.tar.xz', browser_download_url: 'https://example.com/159-linux.tar.xz' }]
+    },
+    {
+      tag_name: 'chromium-core-158',
+      draft: false,
+      assets: [{ name: 'chromium-158-windows-x64.zip', browser_download_url: 'https://example.com/158-win.zip' }]
+    }
+  ];
+  const picked = await downloadEngine.getDownloadUrl('win64', async () => mockReleases);
+  assert.strictEqual(picked.patched, true);
+  assert.strictEqual(picked.version, '158');
+  assert.strictEqual(picked.url, 'https://example.com/158-win.zip');
+});
+
+test('geo-lookup.js: fetchViaNodeProxy uses proxy.host for unauthenticated HTTP proxy', async () => {
+  const { fetchViaNodeProxy } = require('../src/main/geo-lookup');
+  const http = require('http');
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'success', query: '8.8.8.8' }));
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  try {
+    const port = srv.address().port;
+    const okRes = await fetchViaNodeProxy({ protocol: 'http', host: '127.0.0.1', port }, 'http://ip-api.com/json', 3);
+    assert.strictEqual(okRes && okRes.query, '8.8.8.8');
+    // Unreachable host must NOT fall back to 127.0.0.1 on the same port
+    const remoteRes = await fetchViaNodeProxy({ protocol: 'http', host: '192.0.2.1', port }, 'http://ip-api.com/json', 1.5);
+    assert.strictEqual(remoteRes, null);
+  } finally {
+    await new Promise(r => srv.close(r));
+  }
+});
+
+test('chrome-launcher.js: detectPatchedChromeBinary & detectEngineMajorVersion work without hyperion-engine.json', () => {
+  const { detectPatchedChromeBinary, detectEngineMajorVersion } = require(path.join(ROOT, 'src', 'main', 'chrome-launcher.js'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hyp-unit-eng-'));
+  try {
+    const patchedBin = path.join(tmpDir, 'chrome');
+    fs.writeFileSync(patchedBin, Buffer.concat([Buffer.from('ELF'), Buffer.alloc(64), Buffer.from('fingerprint-platform\x00')]));
+    assert.strictEqual(detectPatchedChromeBinary(patchedBin, { noCache: true }), true);
+
+    // Windows layout: chrome.exe stub + chrome.dll carrying Blink switches
+    const winDir = path.join(tmpDir, 'win');
+    fs.mkdirSync(winDir);
+    const winExe = path.join(winDir, 'chrome.exe');
+    const winDll = path.join(winDir, 'chrome.dll');
+    fs.writeFileSync(winExe, 'MZ');
+    fs.writeFileSync(winDll, 'binary --fingerprint-platform switch');
+    assert.strictEqual(detectPatchedChromeBinary(winExe, { noCache: true }), true);
+
+    const stockBin = path.join(tmpDir, 'stock_chrome');
+    fs.writeFileSync(stockBin, 'ELF vanilla chromium binary');
+    assert.strictEqual(detectPatchedChromeBinary(stockBin, { noCache: true }), false);
+
+    assert.strictEqual(
+      detectEngineMajorVersion(stockBin, {
+        noCache: true,
+        execFileSyncFn: () => 'Chromium 155.0.8053.0'
+      }),
+      '155'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ext-installer.js: CRX2/CRX3 header offset parsing & case-insensitive __MSG_*__ lookup', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hyp-unit-crx2-'));
+  try {
+    const zipBuf = buildTestZip([
+      { name: 'manifest.json', data: JSON.stringify({ name: '__MSG_appTitle__', default_locale: 'en_US', version: '1.2.3' }) },
+      { name: '_locales/en_US/messages.json', data: JSON.stringify({ APPTITLE: { message: 'Case Insensitive Ext' } }) }
+    ]);
+    // CRX2 header containing decoy PK\x03\x04 inside signature bytes
+    const pubKey = Buffer.from('PUBKEY');
+    const sig = Buffer.from([0x01, 0x50, 0x4b, 0x03, 0x04, 0x99]);
+    const crx2 = Buffer.alloc(16);
+    crx2.write('Cr24', 0, 'ascii');
+    crx2.writeUInt32LE(2, 4);
+    crx2.writeUInt32LE(pubKey.length, 8);
+    crx2.writeUInt32LE(sig.length, 12);
+    const res = extInstaller.extractCrxBuffer(Buffer.concat([crx2, pubKey, sig, zipBuf]), path.join(tmpDir, 'out'), 'id');
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.name, 'Case Insensitive Ext');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('warmup-runner.js: aborts quickly without 3.5s Browser.close wait & rejects closed WS', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hyp-unit-wfast-'));
+  try {
+    const fakeProc = path.join(tmpDir, 'slow_chrome.js');
+    fs.writeFileSync(fakeProc, 'setInterval(() => {}, 1000);');
+    const launcher = path.join(tmpDir, process.platform === 'win32' ? 'slow.cmd' : 'slow.sh');
+    if (process.platform === 'win32') {
+      fs.writeFileSync(launcher, `@echo off\r\n"${process.execPath}" "${fakeProc}" %*\r\n`);
+    } else {
+      fs.writeFileSync(launcher, `#!/usr/bin/env sh\nexec "${process.execPath}" "${fakeProc}" "$@"\n`, { mode: 0o755 });
+    }
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 80);
+    const t0 = Date.now();
+    const res = await warmupRunner.runWarmupSession({
+      chromeBin: launcher,
+      profileDir: path.join(tmpDir, 'prof'),
+      urls: ['https://example.com'],
+      cdpWaitTimeoutMs: 4000,
+      signal: ac.signal
+    });
+    const elapsed = Date.now() - t0;
+    assert.strictEqual(res.cancelled, true);
+    assert.ok(elapsed < 2200, `Expected fast abort cleanup < 2200ms, got ${elapsed}ms`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('chrome-launcher.js: software WebGL fallback detects basic/virtual Windows GPUs and appends SwiftShader flags', () => {
+  assert.strictEqual(isVirtualOrSoftwareDisplayAdapter({
+    Name: 'Microsoft Basic Display Adapter',
+    AdapterCompatibility: '(Standard display types)',
+    PNPDeviceID: 'PCI\\VEN_1234&DEV_1111'
+  }), true);
+  assert.strictEqual(isVirtualOrSoftwareDisplayAdapter({
+    Name: 'Базовый видеоадаптер (Майкрософт)',
+    InfSection: 'MSBDA',
+    PNPDeviceID: 'PCI\\VEN_1AF4&DEV_1050'
+  }), true);
+  for (const pnp of [
+    'PCI\\VEN_1AF4&DEV_1050',
+    'PCI\\VEN_15AD&DEV_0405',
+    'PCI\\VEN_80EE&DEV_BEEF',
+    'PCI\\VEN_1013&DEV_00B8'
+  ]) {
+    assert.strictEqual(isVirtualOrSoftwareDisplayAdapter({ Name: 'Display', PNPDeviceID: pnp }), true);
+  }
+  assert.strictEqual(isVirtualOrSoftwareDisplayAdapter({
+    Name: 'NVIDIA GeForce RTX 3060',
+    AdapterCompatibility: 'NVIDIA',
+    PNPDeviceID: 'PCI\\VEN_10DE&DEV_2504'
+  }), false);
+
+  assert.strictEqual(shouldUseSoftwareWebglFallback({ software_webgl: true }, { platform: 'linux' }), true);
+  assert.strictEqual(shouldUseSoftwareWebglFallback({ software_webgl: false }, { platform: 'win32' }), false);
+  assert.strictEqual(shouldUseSoftwareWebglFallback({}, { platform: 'linux' }), false);
+
+  const vmOut = JSON.stringify({
+    Name: 'Microsoft Basic Display Adapter',
+    AdapterCompatibility: '(Standard display types)',
+    PNPDeviceID: 'PCI\\VEN_1234&DEV_1111'
+  });
+  assert.strictEqual(shouldUseSoftwareWebglFallback({}, {
+    platform: 'win32',
+    execFileSyncFn: () => vmOut
+  }), true);
+
+  const mixedOut = JSON.stringify([
+    { Name: 'Microsoft Basic Display Adapter', PNPDeviceID: 'ROOT\\BASICDISPLAY', InfSection: 'MSBDA' },
+    { Name: 'Intel(R) UHD Graphics 630', PNPDeviceID: 'PCI\\VEN_8086&DEV_3E92', InfSection: 'iCFL_w10_DS' }
+  ]);
+  assert.strictEqual(shouldUseSoftwareWebglFallback({}, {
+    platform: 'win32',
+    execFileSyncFn: () => mixedOut
+  }), false);
+
+  // Transient PowerShell timeout/failure must NOT poison cache with false
+  const testCache = { value: null };
+  let calls = 0;
+  const flakyExec = () => {
+    calls++;
+    if (calls === 1) throw new Error('ETIMEDOUT');
+    return JSON.stringify({ Name: 'Видеоадаптер', InfSection: 'MSBDA' });
+  };
+  assert.strictEqual(shouldUseSoftwareWebglFallback({}, {
+    platform: 'win32',
+    useCache: true,
+    _cacheStore: testCache,
+    execFileSyncFn: flakyExec
+  }), false);
+  assert.strictEqual(testCache.value, null);
+  assert.strictEqual(shouldUseSoftwareWebglFallback({}, {
+    platform: 'win32',
+    useCache: true,
+    _cacheStore: testCache,
+    execFileSyncFn: flakyExec
+  }), true);
+  assert.strictEqual(testCache.value, true);
+  assert.strictEqual(shouldUseSoftwareWebglFallback({}, {
+    platform: 'win32',
+    useCache: true,
+    _cacheStore: testCache,
+    execFileSyncFn: flakyExec
+  }), true);
+  assert.strictEqual(calls, 2);
+
+  const argsSw = buildChromeArgs({
+    profile: { id: 'p-sw', os: 'windows' },
+    profileDir: 'C:\\tmp\\prof',
+    fp: { user_agent: 'UA', hardware: {}, screen: {}, webgl: {} },
+    enginePatched: false,
+    softwareWebgl: true,
+    hostPlatform: 'win32'
+  });
+  assert.ok(argsSw.includes('--use-gl=angle'));
+  assert.ok(argsSw.includes('--use-angle=swiftshader'));
+  assert.ok(argsSw.includes('--enable-unsafe-swiftshader'));
+
+  const argsHw = buildChromeArgs({
+    profile: { id: 'p-hw', os: 'windows' },
+    profileDir: 'C:\\tmp\\prof',
+    fp: { user_agent: 'UA', hardware: {}, screen: {}, webgl: {} },
+    enginePatched: false,
+    softwareWebgl: false,
+    hostPlatform: 'win32'
+  });
+  assert.ok(!argsHw.includes('--enable-unsafe-swiftshader'));
+});
+
+test('chrome-launcher.js: Stage 1 buildChromeArgs emits screen avail/colorDepth & Client Hints switches', () => {
+  const args = buildChromeArgs({
+    profile: { id: 'p-stage1', os: 'windows' },
+    profileDir: '/tmp/prof_stage1',
+    fp: {
+      user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      platform: 'Win32',
+      hardware: { concurrency: 8, memory: 16 },
+      screen: { width: 1920, height: 1080, avail_width: 1920, avail_height: 1040, color_depth: 24 },
+      webgl: { unmasked_vendor: 'Google Inc. (NVIDIA)', unmasked_renderer: 'ANGLE (NVIDIA)' },
+      client_hints: {
+        platform_version: '15.0.0',
+        architecture: 'x86',
+        bitness: '64',
+        model: ''
+      }
+    },
+    enginePatched: true,
+    hostPlatform: 'win32'
+  });
+  assert.ok(args.includes('--fingerprint-screen-avail-width=1920'));
+  assert.ok(args.includes('--fingerprint-screen-avail-height=1040'));
+  assert.ok(args.includes('--fingerprint-color-depth=24'));
+  assert.ok(args.includes('--fingerprint-ch-platform-version=15.0.0'));
+  assert.ok(args.includes('--fingerprint-ch-arch=x86'));
+  assert.ok(args.includes('--fingerprint-ch-bitness=64'));
+  assert.ok(args.includes('--fingerprint-ch-model='));
+});
+
+test('download_engine.js: preferredVersion prioritization, SHA256SUMS parsing & CLI args', async () => {
+  const mockReleases = [
+    {
+      tag_name: 'chromium-core-159.0.0.1',
+      draft: false,
+      assets: [
+        { name: 'hyperion-chromium-159.0.0.1-windows-x64.zip', browser_download_url: 'https://example.com/159-win.zip' },
+        { name: 'SHA256SUMS.txt', browser_download_url: 'https://example.com/159-sums.txt' }
+      ]
+    },
+    {
+      tag_name: 'chromium-core-158.0.8127.107',
+      draft: false,
+      assets: [
+        { name: 'hyperion-chromium-158.0.8127.107-windows-x64.zip', browser_download_url: 'https://example.com/158-win.zip' },
+        { name: 'SHA256SUMS.txt', browser_download_url: 'https://example.com/158-sums.txt' }
+      ]
+    }
+  ];
+  const exact = await downloadEngine.getDownloadUrl('win64', async () => mockReleases, {
+    preferredVersion: '158.0.8127.107'
+  });
+  assert.strictEqual(exact.version, '158.0.8127.107');
+  assert.strictEqual(exact.assetName, 'hyperion-chromium-158.0.8127.107-windows-x64.zip');
+  assert.strictEqual(exact.checksumUrl, 'https://example.com/158-sums.txt');
+
+  const sha = 'a'.repeat(64);
+  const parsedSha = downloadEngine.parseSha256Sums(
+    `${'b'.repeat(64)}  other.tar.xz\n${sha} *hyperion-chromium-158.0.8127.107-windows-x64.zip\n`,
+    'hyperion-chromium-158.0.8127.107-windows-x64.zip'
+  );
+  assert.strictEqual(parsedSha, sha);
+  assert.strictEqual(downloadEngine.parseTargetVersion(['--version=158.0.8127.107']), '158.0.8127.107');
+  assert.strictEqual(downloadEngine.parseLocalArchive(['--archive=/tmp/core.zip']), '/tmp/core.zip');
+
+  // exactVersion must reject older chromium-core releases instead of silently downgrading
+  const onlyOlder = [
+    {
+      tag_name: 'chromium-core-155.0.7000.1',
+      draft: false,
+      assets: [
+        { name: 'hyperion-chromium-155.0.7000.1-linux-x64.tar.xz', browser_download_url: 'https://example.com/155-lin.tar.xz' }
+      ]
+    }
+  ];
+  const exactMissing = await downloadEngine.getDownloadUrl('linux64', async (u) => {
+    if (u.includes('api.github.com/repos/Linchevatel')) return onlyOlder;
+    return null;
+  }, {
+    preferredVersion: '158.0.8127.107-1',
+    exactVersion: true
+  });
+  assert.strictEqual(exactMissing.patched, false);
+
+  const exactSrcMatch = await downloadEngine.getDownloadUrl('linux64', async () => mockReleases.map(r => ({
+    ...r,
+    assets: r.assets.map(a => ({ ...a, name: a.name.replace('windows-x64.zip', 'linux-x64.tar.xz') }))
+  })), {
+    preferredVersion: '158.0.8127.107-1',
+    exactVersion: true
+  });
+  assert.strictEqual(exactSrcMatch.patched, true);
+  assert.strictEqual(exactSrcMatch.version, '158.0.8127.107');
+});
+
+test('package_chromium_core.js: collects & stages Windows/Linux runtime bundles with hyperion-engine.json', () => {
+  const pkgCore = require(path.join(ROOT, 'scripts', 'package_chromium_core.js'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hyp-unit-pkg-'));
+  try {
+    const winOut = path.join(tmpDir, 'win-out');
+    const winStage = path.join(tmpDir, 'win-stage');
+    fs.mkdirSync(path.join(winOut, 'locales'), { recursive: true });
+    fs.writeFileSync(path.join(winOut, 'chrome.exe'), 'MZ');
+    fs.writeFileSync(path.join(winOut, 'chrome.dll'), 'DLL');
+    fs.writeFileSync(path.join(winOut, '158.0.8127.107.manifest'), '<assembly/>');
+    fs.writeFileSync(path.join(winOut, 'chrome.pdb'), 'DEBUG_PDB_IGNORED');
+    fs.writeFileSync(path.join(winOut, 'locales', 'en-US.pak'), 'PAK');
+
+    const res = pkgCore.stageChromiumBundle({
+      outDir: winOut,
+      stageDir: winStage,
+      platform: 'win64',
+      version: '158.0.8127.107',
+      patched: true
+    });
+    assert.ok(res.files.includes('chrome.exe'));
+    assert.ok(res.files.includes('158.0.8127.107.manifest'));
+    assert.strictEqual(fs.existsSync(path.join(winStage, 'chrome.pdb')), false);
+    assert.strictEqual(fs.existsSync(path.join(winStage, 'locales', 'en-US.pak')), true);
+    const meta = JSON.parse(fs.readFileSync(path.join(winStage, 'hyperion-engine.json'), 'utf8'));
+    assert.strictEqual(meta.version, '158.0.8127.107');
+    assert.strictEqual(meta.patched, true);
+    assert.strictEqual(meta.platform, 'win64');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('chrome-launcher.js: ensureWindowsSandboxPermissions checks Get-Acl first, grants S-1-15-2-1 RX when missing, and caches cleanly', () => {
+  const cl = require('../src/main/chrome-launcher');
+
+  // 1. When S-1-15-2-1 RX is already present (e.g. Program Files or post-NSIS), skip icacls /T and cache
+  const preGrantedCache = new Set();
+  const preGrantedCmds = [];
+  const okPreGranted = cl.ensureWindowsSandboxPermissions('C:\\Program Files\\Hyperion Browser\\resources\\chrome\\chrome.exe', {
+    platform: 'win32',
+    useCache: true,
+    _cacheStore: preGrantedCache,
+    execFileSyncFn: (cmd) => {
+      preGrantedCmds.push(cmd);
+      return cmd === 'powershell.exe' ? 'OK\r\n' : '';
+    }
+  });
+  assert.strictEqual(okPreGranted, true);
+  assert.deepStrictEqual(preGrantedCmds, ['powershell.exe']);
+  assert.strictEqual(
+    cl.ensureWindowsSandboxPermissions('C:\\Program Files\\Hyperion Browser\\resources\\chrome\\chrome.exe', {
+      platform: 'win32',
+      useCache: true,
+      _cacheStore: preGrantedCache,
+      execFileSyncFn: () => { throw new Error('should hit cache'); }
+    }),
+    true
+  );
+
+  // 2. When S-1-15-2-1 RX is missing, run icacls /grant and cache
+  const cache = new Set();
+  const cmds = [];
+  let lastIcaclsArgs = null;
+  const ok = cl.ensureWindowsSandboxPermissions('C:\\Users\\user\\AppData\\Local\\Programs\\hyperion-browser\\resources\\chrome\\chrome.exe', {
+    platform: 'win32',
+    useCache: true,
+    _cacheStore: cache,
+    execFileSyncFn: (cmd, args) => {
+      cmds.push(cmd);
+      if (cmd === 'icacls.exe') lastIcaclsArgs = args;
+      return '';
+    }
+  });
+  assert.strictEqual(ok, true);
+  assert.deepStrictEqual(cmds, ['powershell.exe', 'icacls.exe']);
+  assert.deepStrictEqual(lastIcaclsArgs, [
+    'C:\\Users\\user\\AppData\\Local\\Programs\\hyperion-browser\\resources\\chrome',
+    '/grant',
+    '*S-1-15-2-1:(OI)(CI)RX',
+    '/T',
+    '/Q'
+  ]);
+
+  // Second call on same dir should hit cache
+  const okCached = cl.ensureWindowsSandboxPermissions('C:\\Users\\user\\AppData\\Local\\Programs\\hyperion-browser\\resources\\chrome\\chrome.exe', {
+    platform: 'win32',
+    useCache: true,
+    _cacheStore: cache,
+    execFileSyncFn: () => {
+      cmds.push('unexpected');
+      return '';
+    }
+  });
+  assert.strictEqual(okCached, true);
+  assert.strictEqual(cmds.length, 2);
+
+  // Linux host should be a no-op
+  assert.strictEqual(cl.ensureWindowsSandboxPermissions('/opt/hyperion/chrome', { platform: 'linux' }), false);
+
+  // Error on icacls must not poison cache
+  const errCache = new Set();
+  let icaclsAttempts = 0;
+  const failFirst = cl.ensureWindowsSandboxPermissions('C:\\temp\\chrome\\chrome.exe', {
+    platform: 'win32',
+    useCache: true,
+    _cacheStore: errCache,
+    execFileSyncFn: (cmd) => {
+      if (cmd === 'powershell.exe') return '';
+      icaclsAttempts++;
+      if (icaclsAttempts === 1) throw new Error('busy');
+      return '';
+    }
+  });
+  assert.strictEqual(failFirst, false);
+  const recoverSecond = cl.ensureWindowsSandboxPermissions('C:\\temp\\chrome\\chrome.exe', {
+    platform: 'win32',
+    useCache: true,
+    _cacheStore: errCache,
+    execFileSyncFn: (cmd) => {
+      if (cmd === 'powershell.exe') return '';
+      icaclsAttempts++;
+      return '';
+    }
+  });
+  assert.strictEqual(recoverSecond, true);
+  assert.strictEqual(icaclsAttempts, 2);
 });
 
 // =========================================================================
