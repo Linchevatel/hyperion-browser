@@ -30,6 +30,7 @@ const {
   clearProfileCaches,
   gracefulTerminateProcess,
   detectPatchedChromeBinary,
+  detectNativeTimezoneSupport,
   detectEngineMajorVersion,
   shouldUseSoftwareWebglFallback,
   ensureWindowsSandboxPermissions
@@ -129,6 +130,22 @@ function getChromeBinary() {
 
 function isPatchedChromeBinary(chromePath) {
   return detectPatchedChromeBinary(chromePath);
+}
+
+function isNativeTimezoneBinary(chromePath) {
+  return detectNativeTimezoneSupport(chromePath);
+}
+
+function getBundledFontsDir() {
+  const candidates = [
+    process.resourcesPath ? path.join(process.resourcesPath, 'fonts') : '',
+    path.join(path.dirname(process.execPath || ''), 'resources', 'fonts'),
+    path.join(__dirname, 'fonts')
+  ];
+  for (const dir of candidates) {
+    if (dir && fs.existsSync(dir)) return dir;
+  }
+  return path.join(__dirname, 'fonts');
 }
 
 // Real engine major version detected from active browser binary (for UA & CRX consistency)
@@ -587,7 +604,8 @@ async function prepareProfileLaunchContext(p, {
   customUrls = null,
   includeUrls = true,
   trackBridge = true,
-  enginePatched = true
+  enginePatched = true,
+  chromePath = null
 } = {}) {
   const profileDir = path.join(PROFILES_DATA_DIR, `profile_${id}`);
   if (!fs.existsSync(profileDir)) fs.mkdirSync(profileDir, { recursive: true });
@@ -636,26 +654,35 @@ async function prepareProfileLaunchContext(p, {
     }
   }
 
-  // Compute effective timezone before building helper extension (needed for Windows Chromium which ignores TZ env)
+  // Compute effective timezone and proxy geo metadata (exit IP, coordinates) for Stage 2 native flags + helper fallback
   const spawnEnv = { ...process.env };
   let effectiveTz = (fp.timezone && fp.timezone !== 'auto') ? fp.timezone : null;
-  if (!effectiveTz && p.proxy && p.proxy.enabled) {
-    if (p.proxy.timezone) {
-      effectiveTz = p.proxy.timezone;
-    } else {
+  if (p.proxy && p.proxy.enabled) {
+    const needsGeo = (!effectiveTz && !p.proxy.timezone) || !p.proxy.proxyIp;
+    if (needsGeo) {
       const geo = await queryProxyGeo(p.proxy);
-      if (geo && geo.timezone) {
-        effectiveTz = geo.timezone;
-        p.proxy.timezone = geo.timezone;
-        p.proxy.country = geo.country;
-        p.proxy.city = geo.city;
+      if (geo) {
+        if (geo.timezone) p.proxy.timezone = geo.timezone;
+        if (geo.country) p.proxy.country = geo.country;
+        if (geo.city) p.proxy.city = geo.city;
+        if (geo.query) p.proxy.proxyIp = geo.query;
+        if (Number.isFinite(geo.lat) && Number.isFinite(geo.lon)) {
+          p.proxy.lat = geo.lat;
+          p.proxy.lon = geo.lon;
+        }
         if (profiles) writeJson(PROFILES_FILE, profiles);
       }
+    }
+    if (!effectiveTz && p.proxy.timezone) {
+      effectiveTz = p.proxy.timezone;
     }
   }
   if (effectiveTz) {
     spawnEnv.TZ = effectiveTz;
   }
+
+  const targetChromeBin = chromePath || getChromeBinary().path;
+  const nativeTimezone = enginePatched ? isNativeTimezoneBinary(targetChromeBin) : false;
 
   const webglPresetsDir = path.join(__dirname, 'data', 'webgl_presets');
   let webglPresetData = null;
@@ -687,6 +714,7 @@ async function prepareProfileLaunchContext(p, {
     {
       hostPlatform: process.platform,
       timezone: effectiveTz,
+      nativeTimezone,
       enginePatched,
       fp,
       webglPresetData
@@ -696,6 +724,15 @@ async function prepareProfileLaunchContext(p, {
 
   const settings = readJson(SETTINGS_FILE, {});
   const softwareWebgl = shouldUseSoftwareWebglFallback(settings);
+  const proxyIp = (p.proxy && p.proxy.enabled && p.proxy.proxyIp) ? p.proxy.proxyIp : null;
+  const geoCoords = (p.proxy && p.proxy.enabled && Number.isFinite(p.proxy.lat) && Number.isFinite(p.proxy.lon))
+    ? { lat: p.proxy.lat, lon: p.proxy.lon }
+    : null;
+  const fontsDir = getBundledFontsDir();
+  const sampleFont = path.join(fontsDir, 'Arial.TTF');
+  if (fs.existsSync(sampleFont)) {
+    ensureWindowsSandboxPermissions(sampleFont);
+  }
   const args = buildChromeArgs({
     profile: p,
     profileDir,
@@ -708,13 +745,17 @@ async function prepareProfileLaunchContext(p, {
     includeUrls,
     enginePatched,
     softwareWebgl,
-    hostPlatform: process.platform
+    hostPlatform: process.platform,
+    timezone: effectiveTz,
+    proxyIp,
+    geoCoords,
+    fontsDir
   });
 
   // Isolated Fonts: Load application-packaged fonts without installing in host system
-  setupProfileFontConfig(profileDir, path.join(__dirname, 'fonts'), p.os || 'windows', spawnEnv);
+  setupProfileFontConfig(profileDir, fontsDir, p.os || 'windows', spawnEnv);
 
-  return { profileDir, fp, args, spawnEnv, bridgeServer, settings, enginePatched };
+  return { profileDir, fp, args, spawnEnv, bridgeServer, settings, enginePatched, nativeTimezone };
 }
 
 async function startProfileProcess(id, customUrls = null) {
@@ -774,7 +815,8 @@ async function startProfileProcess(id, customUrls = null) {
       customUrls,
       includeUrls: true,
       trackBridge: true,
-      enginePatched
+      enginePatched,
+      chromePath: CHROME_BIN
     });
 
     const child = spawn(CHROME_BIN, args, {
@@ -978,7 +1020,8 @@ ipcMain.handle('test-proxy', async (event, proxy) => {
       countryCode: geo.countryCode,
       city: geo.city,
       timezone: geo.timezone,
-      isp: geo.isp
+      isp: geo.isp,
+      ...(Number.isFinite(geo.lat) && Number.isFinite(geo.lon) ? { lat: geo.lat, lon: geo.lon } : {})
     };
   }
   return new Promise((resolve) => {
@@ -1646,7 +1689,8 @@ ipcMain.handle('warmup-profile', async (event, profileId, customUrls) => {
       profiles,
       includeUrls: false,
       trackBridge: false,
-      enginePatched
+      enginePatched,
+      chromePath: CHROME_BIN
     });
     const { profileDir, args, spawnEnv } = ctx;
     bridgeServer = ctx.bridgeServer;
@@ -1808,30 +1852,6 @@ ipcMain.handle('import-backup', async () => {
   }
 });
 
-
-ipcMain.handle('select-chrome-binary', async () => {
-  const isWin = process.platform === 'win32';
-  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
-    title: i18nMain.t('dialog.selectChromeTitle'),
-    properties: ['openFile'],
-    filters: isWin
-      ? [{ name: i18nMain.t('dialog.filterExe'), extensions: ['exe'] }, { name: i18nMain.t('dialog.filterAll'), extensions: ['*'] }]
-      : [{ name: i18nMain.t('dialog.filterExecutables'), extensions: ['*'] }]
-  });
-  if (canceled || !filePaths || filePaths.length === 0) return null;
-  const chosenPath = filePaths[0];
-  const settings = readJson(SETTINGS_FILE, {});
-  settings.chrome_path = chosenPath;
-  writeJson(SETTINGS_FILE, settings);
-  return { path: chosenPath, exists: fs.existsSync(chosenPath) };
-});
-
-ipcMain.handle('rescan-chrome-binary', async () => {
-  const settings = readJson(SETTINGS_FILE, {});
-  delete settings.chrome_path;
-  writeJson(SETTINGS_FILE, settings);
-  return getChromeBinary();
-});
 
 ipcMain.handle('get-system-status', async () => {
   const chromeInfo = getChromeBinary();

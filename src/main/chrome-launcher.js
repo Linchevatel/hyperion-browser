@@ -2,11 +2,17 @@ const fs = require('fs');
 const path = require('path');
 const { execFile, execFileSync } = require('child_process');
 const { promisify } = require('util');
-const { approxDeviceMemory } = require('../../fingerprint');
+const {
+  approxDeviceMemory,
+  deriveRectsSeed,
+  deriveWebGpuProfile,
+  getFontsForOs
+} = require('../../fingerprint');
 
 const execFileAsync = promisify(execFile);
 const STALE_LOCK_FILES = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
 const ENGINE_PATCH_CACHE = new Map();
+const ENGINE_TZ_CACHE = new Map();
 const ENGINE_VERSION_CACHE = new Map();
 
 function escapeXml(str) {
@@ -126,7 +132,11 @@ function buildChromeArgs({
   includeUrls = true,
   enginePatched = true,
   softwareWebgl = false,
-  hostPlatform = process.platform
+  hostPlatform = process.platform,
+  timezone = null,
+  proxyIp = null,
+  geoCoords = null,
+  fontsDir = null
 }) {
   const osName = (profile && profile.os) || 'windows';
   const isMobile = osName === 'android' || osName === 'ios' || fp.client_hints?.mobile === true;
@@ -164,6 +174,54 @@ function buildChromeArgs({
     }
     if (fp.client_hints.model !== undefined) {
       args.push(`--fingerprint-ch-model=${fp.client_hints.model}`);
+    }
+  }
+
+  // Stage 2 native C++ switches (ClientRects, Timezone, WebGPU, WebRTC IP, Geolocation, Windows Fonts)
+  if (enginePatched !== false) {
+    const rectsSeed = fp.rects_noise === false
+      ? 0.0
+      : (fp.rects_seed !== undefined ? fp.rects_seed : deriveRectsSeed(fp.profile_id || (profile && profile.id) || ''));
+    args.push(`--fingerprint-rects-seed=${rectsSeed}`);
+
+    const rawTz = timezone || fp.timezone;
+    const effectiveTz = (rawTz && rawTz !== 'auto') ? String(rawTz).trim() : null;
+    if (effectiveTz) {
+      args.push(`--fingerprint-timezone=${effectiveTz}`);
+    }
+
+    const wgpu = (fp.webgpu && fp.webgpu.vendor) ? fp.webgpu : deriveWebGpuProfile(fp.webgl, osName);
+    if (wgpu.vendor) args.push(`--fingerprint-webgpu-vendor=${wgpu.vendor}`);
+    if (wgpu.architecture) args.push(`--fingerprint-webgpu-arch=${wgpu.architecture}`);
+    if (wgpu.device !== undefined && wgpu.device !== '') args.push(`--fingerprint-webgpu-device=${wgpu.device}`);
+    if (wgpu.description !== undefined && wgpu.description !== '') args.push(`--fingerprint-webgpu-description=${wgpu.description}`);
+    args.push(`--fingerprint-webgpu-fallback=${Boolean(wgpu.is_fallback)}`);
+
+    const proxyEnabled = Boolean(profile && profile.proxy && profile.proxy.enabled);
+    const webrtcModeNow = fp.webrtc_mode || 'proxy_only';
+    const rawRtcIp = proxyIp || (proxyEnabled && profile.proxy.proxyIp) || null;
+    if (webrtcModeNow === 'proxy_only' && rawRtcIp && typeof rawRtcIp === 'string' && rawRtcIp.trim()) {
+      args.push(`--fingerprint-webrtc-ip=${rawRtcIp.trim()}`);
+    }
+
+    const coords = geoCoords || (proxyEnabled &&
+      Number.isFinite(profile.proxy.lat) && Number.isFinite(profile.proxy.lon)
+      ? { lat: profile.proxy.lat, lon: profile.proxy.lon, accuracy: profile.proxy.accuracy }
+      : null);
+    if (coords && Number.isFinite(coords.lat) && Number.isFinite(coords.lon) &&
+        coords.lat >= -90 && coords.lat <= 90 && coords.lon >= -180 && coords.lon <= 180) {
+      const acc = (Number.isFinite(coords.accuracy) && coords.accuracy > 0) ? coords.accuracy : 50;
+      args.push(`--fingerprint-geo=${coords.lat},${coords.lon},${acc}`);
+    }
+
+    if (hostPlatform === 'win32') {
+      const fontList = (Array.isArray(fp.fonts) && fp.fonts.length > 0) ? fp.fonts : getFontsForOs(osName);
+      if (fontList.length > 0) {
+        args.push(`--fingerprint-fonts=${fontList.join(',')}`);
+      }
+      if (fontsDir && fs.existsSync(fontsDir)) {
+        args.push(`--fingerprint-fonts-dir=${fontsDir}`);
+      }
     }
   }
 
@@ -443,6 +501,7 @@ async function gracefulTerminateProcess(proc, {
 }
 
 const PATCH_MARKER_BUF = Buffer.from('fingerprint-platform', 'ascii');
+const TIMEZONE_MARKER_BUF = Buffer.from('fingerprint-timezone', 'ascii');
 
 function fileContainsAsciiMarker(filePath, markerBuf = PATCH_MARKER_BUF) {
   let fd;
@@ -559,6 +618,53 @@ function detectPatchedChromeBinary(chromePath, options = {}) {
     ENGINE_PATCH_CACHE.set(cacheKey, patched);
   }
   return patched;
+}
+
+function detectNativeTimezoneSupport(chromePath, options = {}) {
+  if (!chromePath || !fs.existsSync(chromePath)) return false;
+  try {
+    const metaPath = path.join(path.dirname(chromePath), 'hyperion-engine.json');
+    if (fs.existsSync(metaPath)) {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      if (meta && typeof meta.nativeTimezone === 'boolean') {
+        return meta.nativeTimezone;
+      }
+      if (meta && meta.patched === false) {
+        return false;
+      }
+    }
+  } catch (e) {}
+
+  const candidates = getBinaryScanCandidates(chromePath);
+  const statSigParts = [];
+  for (const cand of candidates) {
+    try {
+      const st = fs.statSync(cand);
+      if (st.isFile()) {
+        statSigParts.push(`${cand}:${st.mtimeMs}:${st.size}`);
+      }
+    } catch (e) {}
+  }
+  const cacheKey = statSigParts.join('|');
+  if (!options.noCache && cacheKey && ENGINE_TZ_CACHE.has(cacheKey)) {
+    return ENGINE_TZ_CACHE.get(cacheKey);
+  }
+
+  let supported = false;
+  for (const cand of candidates) {
+    try {
+      const st = fs.statSync(cand);
+      if (st.isFile() && fileContainsAsciiMarker(cand, TIMEZONE_MARKER_BUF)) {
+        supported = true;
+        break;
+      }
+    } catch (e) {}
+  }
+
+  if (!options.noCache && cacheKey) {
+    ENGINE_TZ_CACHE.set(cacheKey, supported);
+  }
+  return supported;
 }
 
 function readFallbackChromiumMajor(fallbackDir) {
@@ -814,6 +920,7 @@ module.exports = {
   clearProfileCaches,
   gracefulTerminateProcess,
   detectPatchedChromeBinary,
+  detectNativeTimezoneSupport,
   detectEngineMajorVersion,
   isVirtualOrSoftwareDisplayAdapter,
   shouldUseSoftwareWebglFallback,

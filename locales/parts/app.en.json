@@ -41,12 +41,6 @@
     "tagPlaceholder": "For example: Crypto, KYC, Warmup..."
   },
   "status": {
-    "checking": "Checking...",
-    "detected": "Detected",
-    "detectedPatched": "Patched Chromium (C++)",
-    "detectedJsFallback": "Bundled Chromium (JS Antidetect)",
-    "notFound": "Not found",
-    "notDefined": "Not specified",
     "chromeMissing": "Chrome binary missing",
     "online": "ONLINE"
   },
@@ -148,8 +142,6 @@
   },
   "settings": {
     "browserCoreNotFound": "Browser core not found. Check installation or update the application.",
-    "chromePathUpdated": "Chrome executable path updated",
-    "chromeRescanned": "Browser engine detected automatically",
     "saved": "Settings saved",
     "cacheCleared": "Cache successfully cleared for {count} profiles.",
     "backupSaved": "Backup saved to file: {path}",

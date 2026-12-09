@@ -80,6 +80,7 @@ function buildProfileHelperFiles({
   hostPlatform = process.platform,
   timezone = null,
   forceJsTimezone = false,
+  nativeTimezone = false,
   enginePatched = true,
   fp = null,
   webglPresetData = null
@@ -164,7 +165,7 @@ chrome.webRequest.onAuthRequired.addListener(
   }).filter(v => v.name);
 
   const effectiveTz = (timezone && timezone !== 'auto') ? String(timezone) : null;
-  const enableJsTimezone = Boolean(effectiveTz) && (hostPlatform === 'win32' || forceJsTimezone === true);
+  const enableJsTimezone = Boolean(effectiveTz) && (forceJsTimezone === true || (!nativeTimezone && hostPlatform === 'win32'));
   const needJsFpFallback = enginePatched === false && fp && typeof fp === 'object';
   const fallbackFpPayload = needJsFpFallback ? {
     platform: fp.platform || 'Win32',
@@ -178,6 +179,9 @@ chrome.webRequest.onAuthRequired.addListener(
       unmasked_renderer: fp.webgl.unmasked_renderer || ''
     } : null,
     webglPreset: buildCompactWebglPreset(webglPresetData),
+    webgpu: fp.webgpu || null,
+    rectsNoise: fp.rects_noise !== false,
+    rectsSeed: fp.rects_seed ?? 0,
     canvasNoise: fp.canvas_noise !== false,
     canvasSeed: fp.canvas_seed || 0.002,
     audioNoise: fp.audio_noise !== false,
@@ -713,6 +717,57 @@ chrome.webRequest.onAuthRequired.addListener(
           } catch (e) {}
           return buf;
         }, 'getChannelData');
+      }
+    } catch (e) {}
+
+    // ClientRects deterministic sub-pixel fallback
+    try {
+      if (jsFp.rectsNoise && jsFp.rectsSeed && typeof Element !== 'undefined' && Element.prototype.getBoundingClientRect) {
+        const rSeed = Number(jsFp.rectsSeed) || 0;
+        const deltaX = (((Math.abs(Math.round(rSeed * 1000000)) % 9) + 1) * 1e-5);
+        const deltaY = (((Math.abs(Math.round(rSeed * 7919)) % 9) + 1) * 1e-5);
+        const origGetBCR = Element.prototype.getBoundingClientRect;
+        Element.prototype.getBoundingClientRect = maskNative(function getBoundingClientRect() {
+          const rect = origGetBCR.call(this);
+          if (!rect || (rect.width === 0 && rect.height === 0)) return rect;
+          try {
+            if (typeof DOMRect === 'function') {
+              return new DOMRect(rect.x + deltaX, rect.y + deltaY, rect.width + deltaX, rect.height + deltaY);
+            }
+          } catch (e) {}
+          return rect;
+        }, 'getBoundingClientRect');
+      }
+    } catch (e) {}
+
+    // WebGPU adapter info fallback
+    try {
+      if (jsFp.webgpu && jsFp.webgpu.vendor && typeof navigator !== 'undefined' && navigator.gpu && navigator.gpu.requestAdapter) {
+        const wg = jsFp.webgpu;
+        const origReqAdapter = navigator.gpu.requestAdapter.bind(navigator.gpu);
+        navigator.gpu.requestAdapter = maskNative(async function requestAdapter(options) {
+          const adapter = await origReqAdapter(options);
+          if (!adapter) return adapter;
+          try {
+            const origInfo = adapter.info;
+            const spoofedInfo = {
+              vendor: wg.vendor || (origInfo && origInfo.vendor) || '',
+              architecture: wg.architecture !== undefined ? wg.architecture : ((origInfo && origInfo.architecture) || ''),
+              device: wg.device !== undefined ? wg.device : ((origInfo && origInfo.device) || ''),
+              description: wg.description !== undefined ? wg.description : ((origInfo && origInfo.description) || ''),
+              isFallbackAdapter: typeof wg.is_fallback === 'boolean' ? wg.is_fallback : Boolean(origInfo && origInfo.isFallbackAdapter)
+            };
+            if (typeof GPUAdapterInfo !== 'undefined') {
+              try { Object.setPrototypeOf(spoofedInfo, GPUAdapterInfo.prototype); } catch (e) {}
+            }
+            Object.defineProperty(adapter, 'info', {
+              get: maskNative(function() { return spoofedInfo; }, 'get info'),
+              configurable: true,
+              enumerable: true
+            });
+          } catch (e) {}
+          return adapter;
+        }, 'requestAdapter');
       }
     } catch (e) {}
   }

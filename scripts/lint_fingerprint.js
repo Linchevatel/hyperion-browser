@@ -91,6 +91,25 @@ function lintProfile(fp, os) {
     fail(os, id, 'hw-mismatch', `${r} с ${fp.hardware.memory}GB RAM`);
   }
 
+  // 11. Stage 2: rects_seed, WebGPU ↔ WebGL vendor, OS font allowlist
+  if (typeof fp.rects_seed !== 'number' || !Number.isFinite(fp.rects_seed) || fp.rects_seed <= 0) {
+    fail(os, id, 'rects-seed', `некорректный rects_seed=${fp.rects_seed}`);
+  }
+  if (!fp.webgpu || !fp.webgpu.vendor) {
+    fail(os, id, 'webgpu', 'отсутствует fp.webgpu.vendor');
+  } else {
+    const lowR = r.toLowerCase();
+    if (lowR.includes('nvidia') && fp.webgpu.vendor !== 'nvidia') {
+      fail(os, id, 'webgpu', `NVIDIA WebGL (${r}) ≠ WebGPU vendor (${fp.webgpu.vendor})`);
+    }
+    if ((lowR.includes('apple') || os === 'macos') && /apple/i.test(r) && fp.webgpu.vendor !== 'apple') {
+      fail(os, id, 'webgpu', `Apple WebGL (${r}) ≠ WebGPU vendor (${fp.webgpu.vendor})`);
+    }
+  }
+  if (['windows', 'macos', 'linux'].includes(os) && (!Array.isArray(fp.fonts) || fp.fonts.length < 5)) {
+    fail(os, id, 'fonts', `пустой или слишком короткий allowlist шрифтов для ${os}`);
+  }
+
   kitStats[id] = (kitStats[id] || 0) + 1;
 }
 

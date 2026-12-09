@@ -2067,6 +2067,103 @@ test('chrome-launcher.js: ensureWindowsSandboxPermissions checks Get-Acl first, 
   assert.strictEqual(icaclsAttempts, 2);
 });
 
+test('Stage 2 fingerprint & launcher: rects_seed, webgpu, fonts, geo coords, nativeTimezone & args', () => {
+  const fpMod = require(path.join(ROOT, 'fingerprint.js'));
+  const cl = require(path.join(ROOT, 'src', 'main', 'chrome-launcher.js'));
+  const { normalizeGeoResponse } = require(path.join(ROOT, 'src', 'main', 'geo-lookup.js'));
+  const { buildProfileHelperFiles } = require(path.join(ROOT, 'src', 'main', 'profile-helper.js'));
+
+  const winFp = fpMod.generateFingerprint('windows', 'stage2-win-1', 158);
+  const macFp = fpMod.generateFingerprint('macos', 'stage2-mac-1', 158);
+  assert.ok(winFp.rects_seed > 0);
+  assert.ok(macFp.rects_seed > 0);
+  assert.notStrictEqual(winFp.rects_seed, macFp.rects_seed);
+  assert.ok(winFp.webgpu && winFp.webgpu.vendor);
+  assert.ok(Array.isArray(macFp.fonts) && macFp.fonts.includes('Helvetica') && !macFp.fonts.includes('Segoe UI'));
+  assert.ok(Array.isArray(winFp.fonts) && winFp.fonts.includes('Segoe UI'));
+
+  const geoApi = normalizeGeoResponse('ip-api', {
+    status: 'success', query: '1.2.3.4', country: 'Germany', countryCode: 'DE', city: 'Frankfurt', timezone: 'Europe/Berlin', isp: 'Hetzner', lat: 50.1109, lon: 8.6821
+  });
+  assert.strictEqual(geoApi.lat, 50.1109);
+  assert.strictEqual(geoApi.lon, 8.6821);
+
+  const geoInfo = normalizeGeoResponse('ipinfo.io', {
+    ip: '5.6.7.8', country: 'US', city: 'New York', timezone: 'America/New_York', org: 'AS1', loc: '40.7128,-74.0060'
+  });
+  assert.strictEqual(geoInfo.lat, 40.7128);
+  assert.strictEqual(geoInfo.lon, -74.006);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hyp-unit-s2-'));
+  try {
+    const fontsDir = path.join(tmpDir, 'fonts');
+    fs.mkdirSync(fontsDir, { recursive: true });
+    const winArgs = cl.buildChromeArgs({
+      profile: { id: 'p2', os: 'windows', proxy: { enabled: true, proxyIp: '1.2.3.4', lat: 50.11, lon: 8.68 } },
+      profileDir: tmpDir,
+      fp: { ...macFp, webrtc_mode: 'proxy_only' },
+      enginePatched: true,
+      hostPlatform: 'win32',
+      timezone: 'Europe/Berlin',
+      fontsDir
+    });
+    assert.ok(winArgs.some(a => a.startsWith('--fingerprint-rects-seed=')));
+    assert.ok(winArgs.includes('--fingerprint-timezone=Europe/Berlin'));
+    assert.ok(winArgs.some(a => a.startsWith('--fingerprint-webgpu-vendor=')));
+    assert.ok(winArgs.includes('--fingerprint-webrtc-ip=1.2.3.4'));
+    assert.ok(winArgs.includes('--fingerprint-geo=50.11,8.68,50'));
+    assert.ok(winArgs.some(a => a.startsWith('--fingerprint-fonts=') && a.includes('Helvetica') && !a.includes('Segoe UI')));
+    assert.ok(winArgs.includes(`--fingerprint-fonts-dir=${fontsDir}`));
+
+    // Disabled proxy must NOT leak stale proxyIp or lat/lon from profile.proxy
+    const disabledProxyArgs = cl.buildChromeArgs({
+      profile: { id: 'p2-off', os: 'windows', proxy: { enabled: false, proxyIp: '1.2.3.4', lat: 50.11, lon: 8.68, accuracy: 25 } },
+      profileDir: tmpDir,
+      fp: { ...macFp, webrtc_mode: 'proxy_only' },
+      enginePatched: true,
+      hostPlatform: 'win32',
+      fontsDir
+    });
+    assert.ok(!disabledProxyArgs.some(a => a.startsWith('--fingerprint-webrtc-ip=')), 'Disabled proxy must not emit --fingerprint-webrtc-ip');
+    assert.ok(!disabledProxyArgs.some(a => a.startsWith('--fingerprint-geo=')), 'Disabled proxy must not emit --fingerprint-geo');
+
+    // detectNativeTimezoneSupport binary marker detection + cache
+    const fakeBin = path.join(tmpDir, 'chrome');
+    fs.writeFileSync(fakeBin, 'ELF...--fingerprint-platform...--fingerprint-timezone...END');
+    assert.strictEqual(cl.detectPatchedChromeBinary(fakeBin, { noCache: true }), true);
+    assert.strictEqual(cl.detectNativeTimezoneSupport(fakeBin, { noCache: true }), true);
+    const oldBin = path.join(tmpDir, 'chrome-s1');
+    fs.writeFileSync(oldBin, 'ELF...--fingerprint-platform...ONLY');
+    assert.strictEqual(cl.detectNativeTimezoneSupport(oldBin, { noCache: true }), false);
+
+    // profile-helper with nativeTimezone: true must NOT override Date.prototype.getTimezoneOffset
+    const nativeHelper = buildProfileHelperFiles({
+      os: 'windows',
+      profileId: 'p2',
+      hostPlatform: 'win32',
+      timezone: 'Europe/Berlin',
+      nativeTimezone: true,
+      enginePatched: true,
+      fp: winFp
+    });
+    assert.strictEqual(nativeHelper.contentJs.includes('const targetTz = null;'), true);
+
+    const unpatchedHelper = buildProfileHelperFiles({
+      os: 'windows',
+      profileId: 'p2',
+      hostPlatform: 'win32',
+      timezone: 'Europe/Berlin',
+      nativeTimezone: false,
+      enginePatched: false,
+      fp: winFp
+    });
+    assert.strictEqual(unpatchedHelper.contentJs.includes('navigator.gpu.requestAdapter'), true);
+    assert.strictEqual(unpatchedHelper.contentJs.includes('getBoundingClientRect'), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 // =========================================================================
 // RUNNER
 // =========================================================================

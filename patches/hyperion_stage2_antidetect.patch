@@ -1,0 +1,1704 @@
+diff --git a/components/services/font_data/dwrite_local_font_matcher.cc b/components/services/font_data/dwrite_local_font_matcher.cc
+index 8571b6f..4be9d35 100644
+--- a/components/services/font_data/dwrite_local_font_matcher.cc
++++ b/components/services/font_data/dwrite_local_font_matcher.cc
+@@ -4,6 +4,14 @@
+ 
+ #include "components/services/font_data/dwrite_local_font_matcher.h"
+ 
++#include <set>
++
++#include "base/command_line.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_path.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++
+ #include <string>
+ 
+ #include "base/strings/utf_string_conversions.h"
+@@ -139,11 +147,94 @@ void DWriteLocalFontMatcher::EnsureDirectWriteInitialized() {
+   GetLocalFontSet(factory3);
+ }
+ 
++namespace {
++
++bool HyperionMatcherEntryMatchesAllowlist(
++    IDWriteFontSet* font_set,
++    UINT32 font_index,
++    const std::set<std::string>& allowed_lower) {
++  constexpr DWRITE_FONT_PROPERTY_ID kProps[] = {
++      DWRITE_FONT_PROPERTY_ID_FAMILY_NAME,
++      DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME,
++  };
++  for (DWRITE_FONT_PROPERTY_ID prop_id : kProps) {
++    BOOL exists = FALSE;
++    Microsoft::WRL::ComPtr<IDWriteLocalizedStrings> names;
++    if (FAILED(font_set->GetPropertyValues(font_index, prop_id, &exists,
++                                           &names)) ||
++        !exists || !names) {
++      continue;
++    }
++    UINT32 count = names->GetCount();
++    for (UINT32 i = 0; i < count; ++i) {
++      UINT32 len = 0;
++      if (FAILED(names->GetStringLength(i, &len)) || len == 0) {
++        continue;
++      }
++      std::wstring buf(len + 1, L'\0');
++      if (FAILED(names->GetString(i, buf.data(), len + 1))) {
++        continue;
++      }
++      buf.resize(len);
++      std::string folded = base::ToLowerASCII(base::WideToUTF8(buf));
++      if (allowed_lower.contains(folded)) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++void HyperionMatcherAddFontFile(IDWriteFactory3* factory3,
++                                IDWriteFontSetBuilder* builder,
++                                const base::FilePath& path) {
++  Microsoft::WRL::ComPtr<IDWriteFontFile> font_file;
++  if (FAILED(factory3->CreateFontFileReference(path.value().c_str(), nullptr,
++                                               &font_file))) {
++    return;
++  }
++  BOOL supported = FALSE;
++  DWRITE_FONT_FILE_TYPE file_type;
++  UINT32 n_fonts = 0;
++  if (FAILED(font_file->Analyze(&supported, &file_type, nullptr, &n_fonts)) ||
++      !supported) {
++    return;
++  }
++  for (UINT32 font_index = 0; font_index < n_fonts; ++font_index) {
++    Microsoft::WRL::ComPtr<IDWriteFontFaceReference> font_face;
++    if (SUCCEEDED(factory3->CreateFontFaceReference(
++            font_file.Get(), font_index, DWRITE_FONT_SIMULATIONS_NONE,
++            &font_face)) &&
++        font_face) {
++      builder->AddFontFaceReference(font_face.Get());
++    }
++  }
++}
++
++}  // namespace
++
+ void DWriteLocalFontMatcher::GetLocalFontSet(
+     const Microsoft::WRL::ComPtr<IDWriteFactory3>& factory3) {
+   const std::vector<base::FilePath>* sideloaded_fonts =
+       gfx::win::GetSideloadedFontsForTesting();  // IN-TEST
+-  if (!sideloaded_fonts) {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  std::set<std::string> allowed_lower;
++  bool has_fonts_list = false;
++  base::FilePath fonts_dir;
++  if (cmd) {
++    if (cmd->HasSwitch("fingerprint-fonts")) {
++      std::string raw = cmd->GetSwitchValueASCII("fingerprint-fonts");
++      for (const std::string& token : base::SplitString(
++               raw, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++        allowed_lower.insert(base::ToLowerASCII(token));
++      }
++      has_fonts_list = !allowed_lower.empty();
++    }
++    if (cmd->HasSwitch("fingerprint-fonts-dir")) {
++      fonts_dir = cmd->GetSwitchValuePath("fingerprint-fonts-dir");
++    }
++  }
++  if (!sideloaded_fonts && !has_fonts_list && fonts_dir.empty()) {
+     HRESULT hr = factory3->GetSystemFontSet(&system_font_set_);
+     if (FAILED(hr)) {
+       system_font_set_ = nullptr;
+@@ -157,7 +248,8 @@ void DWriteLocalFontMatcher::GetLocalFontSet(
+     return;
+   }
+ 
+-  for (const auto& path : *sideloaded_fonts) {
++  if (sideloaded_fonts) {
++    for (const auto& path : *sideloaded_fonts) {
+     Microsoft::WRL::ComPtr<IDWriteFontFile> font_file;
+     hr = factory3->CreateFontFileReference(path.value().c_str(), nullptr,
+                                            &font_file);
+@@ -185,15 +277,62 @@ void DWriteLocalFontMatcher::GetLocalFontSet(
+     }
+   }
+ 
++  }
++
++  if (!fonts_dir.empty()) {
++    Microsoft::WRL::ComPtr<IDWriteFontSetBuilder> dir_builder;
++    if (SUCCEEDED(factory3->CreateFontSetBuilder(&dir_builder)) && dir_builder) {
++      base::FileEnumerator enumerator(fonts_dir, false,
++                                      base::FileEnumerator::FILES);
++      for (base::FilePath path = enumerator.Next(); !path.empty();
++           path = enumerator.Next()) {
++        std::string ext = base::ToLowerASCII(base::WideToUTF8(path.Extension()));
++        if (ext == ".ttf" || ext == ".otf" || ext == ".ttc") {
++          HyperionMatcherAddFontFile(factory3.Get(), dir_builder.Get(), path);
++        }
++      }
++      Microsoft::WRL::ComPtr<IDWriteFontSet> dir_set;
++      if (SUCCEEDED(dir_builder->CreateFontSet(&dir_set)) && dir_set) {
++        UINT32 dir_count = dir_set->GetFontCount();
++        for (UINT32 i = 0; i < dir_count; ++i) {
++          if (has_fonts_list &&
++              !HyperionMatcherEntryMatchesAllowlist(dir_set.Get(), i,
++                                                   allowed_lower)) {
++            continue;
++          }
++          Microsoft::WRL::ComPtr<IDWriteFontFaceReference> face_ref;
++          if (SUCCEEDED(dir_set->GetFontFaceReference(i, &face_ref)) &&
++              face_ref) {
++            font_set_builder->AddFontFaceReference(face_ref.Get());
++          }
++        }
++      }
++    }
++  }
++
+   Microsoft::WRL::ComPtr<IDWriteFontSet> system_font_set;
+   hr = factory3->GetSystemFontSet(&system_font_set);
+   if (FAILED(hr)) {
+     return;
+   }
+ 
+-  hr = font_set_builder->AddFontSet(system_font_set.Get());
+-  if (FAILED(hr)) {
+-    return;
++  if (!has_fonts_list) {
++    hr = font_set_builder->AddFontSet(system_font_set.Get());
++    if (FAILED(hr)) {
++      return;
++    }
++  } else {
++    UINT32 sys_count = system_font_set->GetFontCount();
++    for (UINT32 i = 0; i < sys_count; ++i) {
++      if (HyperionMatcherEntryMatchesAllowlist(system_font_set.Get(), i,
++                                               allowed_lower)) {
++        Microsoft::WRL::ComPtr<IDWriteFontFaceReference> face_ref;
++        if (SUCCEEDED(system_font_set->GetFontFaceReference(i, &face_ref)) &&
++            face_ref) {
++          font_set_builder->AddFontFaceReference(face_ref.Get());
++        }
++      }
++    }
+   }
+ 
+   hr = font_set_builder->CreateFontSet(&system_font_set_);
+diff --git a/components/services/font_data/font_data_service_impl.cc b/components/services/font_data/font_data_service_impl.cc
+index d60443b..d43f982 100644
+--- a/components/services/font_data/font_data_service_impl.cc
++++ b/components/services/font_data/font_data_service_impl.cc
+@@ -6,6 +6,20 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include <windows.h>
++#include <dwrite_3.h>
++#include <wrl/client.h>
++
++#include <array>
++#include <set>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_path.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "third_party/skia/include/ports/SkTypeface_win.h"
++#include "ui/gfx/win/direct_write.h"
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ #include <algorithm>
+@@ -101,8 +115,235 @@ FontDataServiceImpl::MappedAsset::MappedAsset(
+ 
+ FontDataServiceImpl::MappedAsset::~MappedAsset() = default;
+ 
++
++#if BUILDFLAG(IS_WIN)
++namespace {
++
++constexpr std::array<const wchar_t*, 8> kHyperionLastResortFontNames = {
++    L"Sans",     L"Arial",   L"MS UI Gothic",    L"Microsoft Sans Serif",
++    L"Segoe UI", L"Calibri", L"Times New Roman", L"Courier New"};
++
++bool HyperionFontSetEntryMatchesAllowlist(
++    IDWriteFontSet* font_set,
++    UINT32 font_index,
++    const std::set<std::string>& allowed_lower) {
++  constexpr DWRITE_FONT_PROPERTY_ID kProps[] = {
++      DWRITE_FONT_PROPERTY_ID_FAMILY_NAME,
++      DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME,
++  };
++  for (DWRITE_FONT_PROPERTY_ID prop_id : kProps) {
++    BOOL exists = FALSE;
++    Microsoft::WRL::ComPtr<IDWriteLocalizedStrings> names;
++    if (FAILED(font_set->GetPropertyValues(font_index, prop_id, &exists,
++                                           &names)) ||
++        !exists || !names) {
++      continue;
++    }
++    UINT32 count = names->GetCount();
++    for (UINT32 i = 0; i < count; ++i) {
++      UINT32 len = 0;
++      if (FAILED(names->GetStringLength(i, &len)) || len == 0) {
++        continue;
++      }
++      std::wstring buf(len + 1, L'\0');
++      if (FAILED(names->GetString(i, buf.data(), len + 1))) {
++        continue;
++      }
++      buf.resize(len);
++      std::string folded = base::ToLowerASCII(base::WideToUTF8(buf));
++      if (allowed_lower.contains(folded)) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++bool HyperionFontSetEntryIsLastResort(IDWriteFontSet* font_set,
++                                      UINT32 font_index) {
++  std::set<std::string> last_resort;
++  for (const wchar_t* name : kHyperionLastResortFontNames) {
++    last_resort.insert(base::ToLowerASCII(base::WideToUTF8(name)));
++  }
++  return HyperionFontSetEntryMatchesAllowlist(font_set, font_index,
++                                              last_resort);
++}
++
++void HyperionAddFontFileToBuilder(IDWriteFactory3* factory,
++                                  IDWriteFontSetBuilder* builder,
++                                  const base::FilePath& path) {
++  Microsoft::WRL::ComPtr<IDWriteFontFile> font_file;
++  if (FAILED(factory->CreateFontFileReference(path.value().c_str(), nullptr,
++                                              &font_file))) {
++    return;
++  }
++  BOOL supported = FALSE;
++  DWRITE_FONT_FILE_TYPE file_type;
++  UINT32 n_fonts = 0;
++  if (FAILED(font_file->Analyze(&supported, &file_type, nullptr, &n_fonts)) ||
++      !supported) {
++    return;
++  }
++  for (UINT32 font_index = 0; font_index < n_fonts; ++font_index) {
++    Microsoft::WRL::ComPtr<IDWriteFontFaceReference> font_face;
++    if (SUCCEEDED(factory->CreateFontFaceReference(
++            font_file.Get(), font_index, DWRITE_FONT_SIMULATIONS_NONE,
++            &font_face)) &&
++        font_face) {
++      builder->AddFontFaceReference(font_face.Get());
++    }
++  }
++}
++
++sk_sp<SkFontMgr> BuildHyperionDWriteFontManager() {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd) {
++    return nullptr;
++  }
++  std::set<std::string> allowed_lower;
++  bool has_fonts_list = false;
++  base::FilePath fonts_dir;
++  if (cmd->HasSwitch("fingerprint-fonts")) {
++    std::string raw = cmd->GetSwitchValueASCII("fingerprint-fonts");
++    for (const std::string& token : base::SplitString(
++             raw, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++      allowed_lower.insert(base::ToLowerASCII(token));
++    }
++    has_fonts_list = !allowed_lower.empty();
++  }
++  if (cmd->HasSwitch("fingerprint-fonts-dir")) {
++    fonts_dir = cmd->GetSwitchValuePath("fingerprint-fonts-dir");
++  }
++  if (!has_fonts_list && fonts_dir.empty()) {
++    return nullptr;
++  }
++
++  Microsoft::WRL::ComPtr<IDWriteFactory> factory;
++  gfx::win::CreateDWriteFactory(&factory);
++  if (!factory) {
++    return nullptr;
++  }
++  Microsoft::WRL::ComPtr<IDWriteFactory3> factory3;
++  if (FAILED(factory.As(&factory3)) || !factory3) {
++    return nullptr;
++  }
++  Microsoft::WRL::ComPtr<IDWriteFontSetBuilder> font_set_builder;
++  if (FAILED(factory3->CreateFontSetBuilder(&font_set_builder)) ||
++      !font_set_builder) {
++    return nullptr;
++  }
++
++  UINT32 added_count = 0;
++  bool has_last_resort = false;
++
++  if (!fonts_dir.empty()) {
++    Microsoft::WRL::ComPtr<IDWriteFontSetBuilder> dir_builder;
++    if (SUCCEEDED(factory3->CreateFontSetBuilder(&dir_builder)) && dir_builder) {
++      base::FileEnumerator enumerator(fonts_dir, false,
++                                      base::FileEnumerator::FILES);
++      for (base::FilePath path = enumerator.Next(); !path.empty();
++           path = enumerator.Next()) {
++        std::string ext = base::ToLowerASCII(base::WideToUTF8(path.Extension()));
++        if (ext == ".ttf" || ext == ".otf" || ext == ".ttc") {
++          HyperionAddFontFileToBuilder(factory3.Get(), dir_builder.Get(), path);
++        }
++      }
++      Microsoft::WRL::ComPtr<IDWriteFontSet> dir_set;
++      if (SUCCEEDED(dir_builder->CreateFontSet(&dir_set)) && dir_set) {
++        UINT32 dir_count = dir_set->GetFontCount();
++        for (UINT32 i = 0; i < dir_count; ++i) {
++          if (has_fonts_list &&
++              !HyperionFontSetEntryMatchesAllowlist(dir_set.Get(), i,
++                                                   allowed_lower)) {
++            continue;
++          }
++          Microsoft::WRL::ComPtr<IDWriteFontFaceReference> face_ref;
++          if (SUCCEEDED(dir_set->GetFontFaceReference(i, &face_ref)) &&
++              face_ref &&
++              SUCCEEDED(font_set_builder->AddFontFaceReference(face_ref.Get()))) {
++            added_count++;
++            if (!has_last_resort &&
++                HyperionFontSetEntryIsLastResort(dir_set.Get(), i)) {
++              has_last_resort = true;
++            }
++          }
++        }
++      }
++    }
++  }
++
++  Microsoft::WRL::ComPtr<IDWriteFontSet> system_font_set;
++  if (FAILED(factory3->GetSystemFontSet(&system_font_set)) || !system_font_set) {
++    return nullptr;
++  }
++
++  if (!has_fonts_list) {
++    if (FAILED(font_set_builder->AddFontSet(system_font_set.Get()))) {
++      return nullptr;
++    }
++  } else {
++    UINT32 sys_count = system_font_set->GetFontCount();
++    std::vector<UINT32> fallback_indices;
++    for (UINT32 i = 0; i < sys_count; ++i) {
++      if (HyperionFontSetEntryMatchesAllowlist(system_font_set.Get(), i,
++                                               allowed_lower)) {
++        Microsoft::WRL::ComPtr<IDWriteFontFaceReference> face_ref;
++        if (SUCCEEDED(system_font_set->GetFontFaceReference(i, &face_ref)) &&
++            face_ref &&
++            SUCCEEDED(font_set_builder->AddFontFaceReference(face_ref.Get()))) {
++          added_count++;
++          if (!has_last_resort &&
++              HyperionFontSetEntryIsLastResort(system_font_set.Get(), i)) {
++            has_last_resort = true;
++          }
++        }
++      } else if (!has_last_resort && fallback_indices.size() < 4 &&
++                 HyperionFontSetEntryIsLastResort(system_font_set.Get(), i)) {
++        fallback_indices.push_back(i);
++      }
++    }
++    if (!has_last_resort) {
++      for (UINT32 idx : fallback_indices) {
++        Microsoft::WRL::ComPtr<IDWriteFontFaceReference> face_ref;
++        if (SUCCEEDED(system_font_set->GetFontFaceReference(idx, &face_ref)) &&
++            face_ref &&
++            SUCCEEDED(font_set_builder->AddFontFaceReference(face_ref.Get()))) {
++          added_count++;
++        }
++      }
++    }
++    if (added_count == 0) {
++      font_set_builder->AddFontSet(system_font_set.Get());
++    }
++  }
++
++  Microsoft::WRL::ComPtr<IDWriteFontSet> font_set;
++  if (FAILED(font_set_builder->CreateFontSet(&font_set)) || !font_set) {
++    return nullptr;
++  }
++  Microsoft::WRL::ComPtr<IDWriteFontCollection1> collection1;
++  if (FAILED(factory3->CreateFontCollectionFromFontSet(font_set.Get(),
++                                                       &collection1)) ||
++      !collection1) {
++    return nullptr;
++  }
++  return SkFontMgr_New_DirectWrite(factory.Get(), collection1.Get());
++}
++
++}  // namespace
++#endif  // BUILDFLAG(IS_WIN)
++
+ FontDataServiceImpl::FontDataServiceImpl()
+-    : font_manager_(skia::DefaultFontMgr()),
++    : font_manager_(
++#if BUILDFLAG(IS_WIN)
++          []() {
++            sk_sp<SkFontMgr> custom = BuildHyperionDWriteFontManager();
++            return custom ? custom : skia::DefaultFontMgr();
++          }()
++#else
++          skia::DefaultFontMgr()
++#endif
++      ),
+       unmatched_families_(kUnmatchedFamilyCacheSize),
+       local_font_matcher_(LocalFontMatcher::Create()) {
+   CHECK(font_manager_);
+diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
+index 6b59bf2..3f5adb7 100644
+--- a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
++++ b/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
+@@ -18,6 +18,10 @@
+ #include <utility>
+ 
+ #include "base/check_op.h"
++#include "base/command_line.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_path.h"
++#include "base/strings/string_split.h"
+ #include "base/feature_list.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/i18n/case_conversion.h"
+@@ -123,57 +127,207 @@ bool CheckRequiredStylesPresent(IDWriteFontCollection* collection,
+   return true;
+ }
+ 
++bool FontSetEntryMatchesAllowlist(IDWriteFontSet* font_set,
++                                 UINT32 font_index,
++                                 const std::set<std::string>& allowed_lower) {
++  constexpr DWRITE_FONT_PROPERTY_ID kProps[] = {
++      DWRITE_FONT_PROPERTY_ID_FAMILY_NAME,
++      DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME,
++  };
++  for (DWRITE_FONT_PROPERTY_ID prop_id : kProps) {
++    BOOL exists = FALSE;
++    mswr::ComPtr<IDWriteLocalizedStrings> names;
++    if (FAILED(font_set->GetPropertyValues(font_index, prop_id, &exists,
++                                           &names)) ||
++        !exists || !names) {
++      continue;
++    }
++    UINT32 count = names->GetCount();
++    for (UINT32 i = 0; i < count; ++i) {
++      UINT32 len = 0;
++      if (FAILED(names->GetStringLength(i, &len)) || len == 0) {
++        continue;
++      }
++      std::wstring buf(len + 1, L'\0');
++      if (FAILED(names->GetString(i, buf.data(), len + 1))) {
++        continue;
++      }
++      buf.resize(len);
++      std::string folded = base::ToLowerASCII(base::WideToUTF8(buf));
++      if (allowed_lower.contains(folded)) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++bool FontSetEntryIsLastResort(IDWriteFontSet* font_set, UINT32 font_index) {
++  std::set<std::string> last_resort;
++  for (const wchar_t* name : kLastResortFontNames) {
++    last_resort.insert(base::ToLowerASCII(base::WideToUTF8(name)));
++  }
++  return FontSetEntryMatchesAllowlist(font_set, font_index, last_resort);
++}
++
++HRESULT AddFontFileToBuilder(IDWriteFactory3* factory,
++                             IDWriteFontSetBuilder* builder,
++                             const base::FilePath& path) {
++  mswr::ComPtr<IDWriteFontFile> font_file;
++  HRESULT hr = factory->CreateFontFileReference(path.value().c_str(), nullptr,
++                                                &font_file);
++  if (FAILED(hr)) {
++    return hr;
++  }
++  BOOL supported = FALSE;
++  DWRITE_FONT_FILE_TYPE file_type;
++  UINT32 n_fonts = 0;
++  hr = font_file->Analyze(&supported, &file_type, nullptr, &n_fonts);
++  if (FAILED(hr) || !supported) {
++    return FAILED(hr) ? hr : E_FAIL;
++  }
++  for (UINT32 font_index = 0; font_index < n_fonts; ++font_index) {
++    mswr::ComPtr<IDWriteFontFaceReference> font_face;
++    hr = factory->CreateFontFaceReference(font_file.Get(), font_index,
++                                          DWRITE_FONT_SIMULATIONS_NONE,
++                                          &font_face);
++    if (FAILED(hr)) {
++      return hr;
++    }
++    hr = builder->AddFontFaceReference(font_face.Get());
++    if (FAILED(hr)) {
++      return hr;
++    }
++  }
++  return S_OK;
++}
++
+ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
+                                IDWriteFontCollection** collection) {
+-  if (!g_sideloaded_fonts) {
+-    // Normal path - use the system's font collection with no sideloading.
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  std::set<std::string> allowed_lower;
++  bool has_fonts_list = false;
++  base::FilePath fonts_dir;
++  if (cmd) {
++    if (cmd->HasSwitch("fingerprint-fonts")) {
++      std::string raw = cmd->GetSwitchValueASCII("fingerprint-fonts");
++      for (const std::string& token : base::SplitString(
++               raw, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++        allowed_lower.insert(base::ToLowerASCII(token));
++      }
++      has_fonts_list = !allowed_lower.empty();
++    }
++    if (cmd->HasSwitch("fingerprint-fonts-dir")) {
++      fonts_dir = cmd->GetSwitchValuePath("fingerprint-fonts-dir");
++    }
++  }
++
++  if (!g_sideloaded_fonts && !has_fonts_list && fonts_dir.empty()) {
++    // Normal path - use the system's font collection with no sideloading/filtering.
+     return factory->GetSystemFontCollection(collection);
+   }
+-  // If sideloading - build a font set with sideloads then add the system font
+-  // collection.
++
+   mswr::ComPtr<IDWriteFontSetBuilder> font_set_builder;
+   HRESULT hr = factory->CreateFontSetBuilder(&font_set_builder);
+   if (!SUCCEEDED(hr)) {
+     return hr;
+   }
+-  for (auto& path : *g_sideloaded_fonts) {
+-    mswr::ComPtr<IDWriteFontFile> font_file;
+-    hr = factory->CreateFontFileReference(path.value().c_str(), nullptr,
+-                                          &font_file);
+-    if (!SUCCEEDED(hr)) {
+-      return hr;
+-    }
+-    BOOL supported;
+-    DWRITE_FONT_FILE_TYPE file_type;
+-    UINT32 n_fonts;
+-    hr = font_file->Analyze(&supported, &file_type, nullptr, &n_fonts);
+-    if (!SUCCEEDED(hr)) {
+-      return hr;
+-    }
+-    for (UINT32 font_index = 0; font_index < n_fonts; ++font_index) {
+-      mswr::ComPtr<IDWriteFontFaceReference> font_face;
+-      hr = factory->CreateFontFaceReference(font_file.Get(), font_index,
+-                                            DWRITE_FONT_SIMULATIONS_NONE,
+-                                            &font_face);
++
++  UINT32 added_count = 0;
++  bool has_last_resort = false;
++
++  if (g_sideloaded_fonts) {
++    for (auto& path : *g_sideloaded_fonts) {
++      hr = AddFontFileToBuilder(factory.Get(), font_set_builder.Get(), path);
+       if (!SUCCEEDED(hr)) {
+         return hr;
+       }
+-      hr = font_set_builder->AddFontFaceReference(font_face.Get());
+-      if (!SUCCEEDED(hr)) {
+-        return hr;
++      added_count++;
++    }
++  }
++
++  if (!fonts_dir.empty()) {
++    mswr::ComPtr<IDWriteFontSetBuilder> dir_builder;
++    if (SUCCEEDED(factory->CreateFontSetBuilder(&dir_builder))) {
++      base::FileEnumerator enumerator(fonts_dir, false,
++                                      base::FileEnumerator::FILES);
++      for (base::FilePath path = enumerator.Next(); !path.empty();
++           path = enumerator.Next()) {
++        std::string ext = base::ToLowerASCII(base::WideToUTF8(path.Extension()));
++        if (ext == ".ttf" || ext == ".otf" || ext == ".ttc") {
++          AddFontFileToBuilder(factory.Get(), dir_builder.Get(), path);
++        }
++      }
++      mswr::ComPtr<IDWriteFontSet> dir_set;
++      if (SUCCEEDED(dir_builder->CreateFontSet(&dir_set)) && dir_set) {
++        UINT32 dir_count = dir_set->GetFontCount();
++        for (UINT32 i = 0; i < dir_count; ++i) {
++          if (has_fonts_list &&
++              !FontSetEntryMatchesAllowlist(dir_set.Get(), i, allowed_lower)) {
++            continue;
++          }
++          mswr::ComPtr<IDWriteFontFaceReference> face_ref;
++          if (SUCCEEDED(dir_set->GetFontFaceReference(i, &face_ref)) &&
++              face_ref &&
++              SUCCEEDED(font_set_builder->AddFontFaceReference(face_ref.Get()))) {
++            added_count++;
++            if (!has_last_resort && FontSetEntryIsLastResort(dir_set.Get(), i)) {
++              has_last_resort = true;
++            }
++          }
++        }
+       }
+     }
+   }
+-  // Now add the system fonts.
++
++  // Now add system fonts (filtered if --fingerprint-fonts was supplied).
+   mswr::ComPtr<IDWriteFontSet> system_font_set;
+   hr = factory->GetSystemFontSet(&system_font_set);
+   if (!SUCCEEDED(hr)) {
+     return hr;
+   }
+-  hr = font_set_builder->AddFontSet(system_font_set.Get());
+-  if (!SUCCEEDED(hr)) {
+-    return hr;
++
++  if (!has_fonts_list) {
++    hr = font_set_builder->AddFontSet(system_font_set.Get());
++    if (!SUCCEEDED(hr)) {
++      return hr;
++    }
++  } else {
++    UINT32 sys_count = system_font_set->GetFontCount();
++    std::vector<UINT32> fallback_indices;
++    for (UINT32 i = 0; i < sys_count; ++i) {
++      if (FontSetEntryMatchesAllowlist(system_font_set.Get(), i,
++                                        allowed_lower)) {
++        mswr::ComPtr<IDWriteFontFaceReference> face_ref;
++        if (SUCCEEDED(system_font_set->GetFontFaceReference(i, &face_ref)) &&
++            face_ref &&
++            SUCCEEDED(font_set_builder->AddFontFaceReference(face_ref.Get()))) {
++          added_count++;
++          if (!has_last_resort &&
++              FontSetEntryIsLastResort(system_font_set.Get(), i)) {
++            has_last_resort = true;
++          }
++        }
++      } else if (!has_last_resort && fallback_indices.size() < 4 &&
++                 FontSetEntryIsLastResort(system_font_set.Get(), i)) {
++        fallback_indices.push_back(i);
++      }
++    }
++    if (!has_last_resort) {
++      for (UINT32 idx : fallback_indices) {
++        mswr::ComPtr<IDWriteFontFaceReference> face_ref;
++        if (SUCCEEDED(system_font_set->GetFontFaceReference(idx, &face_ref)) &&
++            face_ref &&
++            SUCCEEDED(font_set_builder->AddFontFaceReference(face_ref.Get()))) {
++          added_count++;
++        }
++      }
++    }
++    if (added_count == 0) {
++      font_set_builder->AddFontSet(system_font_set.Get());
++    }
+   }
++
+   // Make the set.
+   mswr::ComPtr<IDWriteFontSet> font_set;
+   hr = font_set_builder->CreateFontSet(&font_set);
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index df36959..779bf40 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -4107,6 +4107,14 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+       "fingerprint-ch-arch",
+       "fingerprint-ch-bitness",
+       "fingerprint-ch-model",
++      "fingerprint-timezone",
++      "fingerprint-rects-seed",
++      "fingerprint-webgpu-vendor",
++      "fingerprint-webgpu-arch",
++      "fingerprint-webgpu-device",
++      "fingerprint-webgpu-description",
++      "fingerprint-webgpu-fallback",
++      "fingerprint-webrtc-ip",
+   };
+   renderer_cmd->CopySwitchesFrom(browser_cmd, kHyperionSwitches);
+ 
+diff --git a/services/device/geolocation/geolocation_context.cc b/services/device/geolocation/geolocation_context.cc
+index 3fa0614..f540499 100644
+--- a/services/device/geolocation/geolocation_context.cc
++++ b/services/device/geolocation/geolocation_context.cc
+@@ -7,14 +7,46 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/command_line.h"
+ #include "base/memory/ptr_util.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/time/time.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "services/device/geolocation/geolocation_impl.h"
+ #include "url/origin.h"
+ 
+ namespace device {
+ 
+-GeolocationContext::GeolocationContext() = default;
++GeolocationContext::GeolocationContext() {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("fingerprint-geo")) {
++    std::string geo_str = cmd->GetSwitchValueASCII("fingerprint-geo");
++    std::vector<std::string_view> parts = base::SplitStringPiece(
++        geo_str, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++    double lat = 0.0;
++    double lon = 0.0;
++    double acc = 50.0;
++    if (parts.size() >= 2 && base::StringToDouble(parts[0], &lat) &&
++        base::StringToDouble(parts[1], &lon) && lat >= -90.0 && lat <= 90.0 &&
++        lon >= -180.0 && lon <= 180.0) {
++      if (parts.size() >= 3) {
++        double parsed_acc = 50.0;
++        if (base::StringToDouble(parts[2], &parsed_acc) && parsed_acc > 0.0) {
++          acc = parsed_acc;
++        }
++      }
++      auto pos = mojom::Geoposition::New();
++      pos->latitude = lat;
++      pos->longitude = lon;
++      pos->accuracy = acc;
++      pos->timestamp = base::Time::Now();
++      pos->is_precise = true;
++      geoposition_override_ =
++          mojom::GeopositionResult::NewPosition(std::move(pos));
++    }
++  }
++}
+ 
+ GeolocationContext::~GeolocationContext() = default;
+ 
+@@ -35,6 +67,11 @@ void GeolocationContext::BindGeolocation(
+                           this, has_precise_permission);
+   impls_.push_back(base::WrapUnique<GeolocationImpl>(impl));
+   if (geoposition_override_) {
++    auto* cmd = base::CommandLine::ForCurrentProcess();
++    if (cmd && cmd->HasSwitch("fingerprint-geo") &&
++        geoposition_override_->is_position()) {
++      geoposition_override_->get_position()->timestamp = base::Time::Now();
++    }
+     impl->SetOverride(*geoposition_override_);
+   } else {
+     impl->StartListeningForUpdates();
+diff --git a/third_party/blink/renderer/core/dom/element.cc b/third_party/blink/renderer/core/dom/element.cc
+index 2f8dc81..e0bd476 100644
+--- a/third_party/blink/renderer/core/dom/element.cc
++++ b/third_party/blink/renderer/core/dom/element.cc
+@@ -33,7 +33,9 @@
+ #include <ranges>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/strings/string_number_conversions.h"
+ #include "cc/input/snap_selection_strategy.h"
+ #include "components/viz/common/surfaces/tracked_element_rects.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -3472,6 +3474,47 @@ void Element::ClientQuads(Vector<gfx::QuadF>& quads) const {
+   }
+ }
+ 
++namespace {
++
++bool GetHyperionRectsSeed(uint32_t* out_seed) {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch("fingerprint-rects-seed")) {
++    return false;
++  }
++  double seed_val = 0.0;
++  if (!base::StringToDouble(
++          cmd->GetSwitchValueASCII("fingerprint-rects-seed"), &seed_val) ||
++      seed_val == 0.0) {
++    return false;
++  }
++  if (out_seed) {
++    *out_seed = static_cast<uint32_t>(std::abs(seed_val) * 10000000.0);
++  }
++  return true;
++}
++
++void PerturbHyperionRect(gfx::RectF& rect, uint32_t seed_int) {
++  if (rect.width() <= 0.0f && rect.height() <= 0.0f) {
++    return;
++  }
++  uint32_t w_q = static_cast<uint32_t>(std::round(rect.width() * 100.0f));
++  uint32_t h_q = static_cast<uint32_t>(std::round(rect.height() * 100.0f));
++  uint32_t hash = (w_q * 73856093u) ^ (h_q * 19349663u) ^ (seed_int * 83492791u);
++  hash ^= hash >> 16;
++  hash *= 0x45d9f3bu;
++  hash ^= hash >> 16;
++  float dx = (static_cast<int>(hash % 21u) - 10) * 0.0001f;
++  float dy = (static_cast<int>((hash >> 8) % 21u) - 10) * 0.0001f;
++  float dw = (static_cast<int>((hash >> 16) % 21u) - 10) * 0.0001f;
++  float dh = (static_cast<int>((hash >> 24) % 21u) - 10) * 0.0001f;
++  rect.set_x(rect.x() + dx);
++  rect.set_y(rect.y() + dy);
++  rect.set_width(std::max(0.0f, rect.width() + dw));
++  rect.set_height(std::max(0.0f, rect.height() + dh));
++}
++
++}  // namespace
++
+ DOMRectList* Element::getClientRects() {
+   Vector<gfx::RectF> rects = GetClientRectsNoAdjustment();
+   if (rects.empty()) {
+@@ -3479,9 +3522,14 @@ DOMRectList* Element::getClientRects() {
+   }
+   LayoutObject* element_layout_object = GetLayoutObject();
+   DCHECK(element_layout_object);
++  uint32_t rects_seed = 0;
++  bool has_rects_seed = GetHyperionRectsSeed(&rects_seed);
+   for (auto& rect : rects) {
+     GetDocument().AdjustRectForScrollAndAbsoluteZoom(rect,
+                                                      *element_layout_object);
++    if (has_rects_seed) {
++      PerturbHyperionRect(rect, rects_seed);
++    }
+   }
+   return MakeGarbageCollected<DOMRectList>(rects);
+ }
+@@ -3572,7 +3620,12 @@ gfx::RectF Element::GetBoundingClientRectNoLifecycleUpdate() const {
+ DOMRect* Element::GetBoundingClientRect() {
+   GetDocument().UpdateStyleAndLayoutForNode(this,
+                                             DocumentUpdateReason::kJavaScript);
+-  return DOMRect::FromRectF(GetBoundingClientRectNoLifecycleUpdate());
++  gfx::RectF rect = GetBoundingClientRectNoLifecycleUpdate();
++  uint32_t rects_seed = 0;
++  if (GetHyperionRectsSeed(&rects_seed)) {
++    PerturbHyperionRect(rect, rects_seed);
++  }
++  return DOMRect::FromRectF(rect);
+ }
+ 
+ DOMRect* Element::GetBoundingClientRectForBinding() {
+diff --git a/third_party/blink/renderer/core/dom/range.cc b/third_party/blink/renderer/core/dom/range.cc
+index 4b6baab..dc0c3b6 100644
+--- a/third_party/blink/renderer/core/dom/range.cc
++++ b/third_party/blink/renderer/core/dom/range.cc
+@@ -25,7 +25,12 @@
+ 
+ #include "third_party/blink/renderer/core/dom/range.h"
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include "base/check.h"
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
+ #include "third_party/blink/renderer/core/display_lock/display_lock_document_state.h"
+ #include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
+ #include "third_party/blink/renderer/core/dom/character_data.h"
+@@ -1657,6 +1662,48 @@ void Range::expand(const String& unit, ExceptionState& exception_state) {
+          result_end.ComputeOffsetInContainerNode(), exception_state);
+ }
+ 
++
++namespace {
++
++bool GetHyperionRectsSeed(uint32_t* out_seed) {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch("fingerprint-rects-seed")) {
++    return false;
++  }
++  double seed_val = 0.0;
++  if (!base::StringToDouble(
++          cmd->GetSwitchValueASCII("fingerprint-rects-seed"), &seed_val) ||
++      seed_val == 0.0) {
++    return false;
++  }
++  if (out_seed) {
++    *out_seed = static_cast<uint32_t>(std::abs(seed_val) * 10000000.0);
++  }
++  return true;
++}
++
++void PerturbHyperionRect(gfx::RectF& rect, uint32_t seed_int) {
++  if (rect.width() <= 0.0f && rect.height() <= 0.0f) {
++    return;
++  }
++  uint32_t w_q = static_cast<uint32_t>(std::round(rect.width() * 100.0f));
++  uint32_t h_q = static_cast<uint32_t>(std::round(rect.height() * 100.0f));
++  uint32_t hash = (w_q * 73856093u) ^ (h_q * 19349663u) ^ (seed_int * 83492791u);
++  hash ^= hash >> 16;
++  hash *= 0x45d9f3bu;
++  hash ^= hash >> 16;
++  float dx = (static_cast<int>(hash % 21u) - 10) * 0.0001f;
++  float dy = (static_cast<int>((hash >> 8) % 21u) - 10) * 0.0001f;
++  float dw = (static_cast<int>((hash >> 16) % 21u) - 10) * 0.0001f;
++  float dh = (static_cast<int>((hash >> 24) % 21u) - 10) * 0.0001f;
++  rect.set_x(rect.x() + dx);
++  rect.set_y(rect.y() + dy);
++  rect.set_width(std::max(0.0f, rect.width() + dw));
++  rect.set_height(std::max(0.0f, rect.height() + dh));
++}
++
++}  // namespace
++
+ DOMRectList* Range::getClientRects() const {
+   // TODO(crbug.com/1499981): This should be removed once synchronized scrolling
+   // impact is understood.
+@@ -1668,6 +1715,18 @@ DOMRectList* Range::getClientRects() const {
+   Vector<gfx::QuadF> quads;
+   GetBorderAndTextQuads(quads);
+ 
++  uint32_t rects_seed = 0;
++  if (GetHyperionRectsSeed(&rects_seed)) {
++    Vector<gfx::RectF> rects;
++    rects.ReserveInitialCapacity(quads.size());
++    for (const auto& quad : quads) {
++      gfx::RectF rect = quad.BoundingBox();
++      PerturbHyperionRect(rect, rects_seed);
++      rects.push_back(rect);
++    }
++    return MakeGarbageCollected<DOMRectList>(rects);
++  }
++
+   return MakeGarbageCollected<DOMRectList>(quads);
+ }
+ 
+@@ -1675,7 +1734,12 @@ DOMRect* Range::getBoundingClientRect() const {
+   // TODO(crbug.com/1499981): This should be removed once synchronized scrolling
+   // impact is understood.
+   SyncScrollAttemptHeuristic::DidAccessScrollOffset();
+-  return DOMRect::FromRectF(BoundingRect());
++  gfx::RectF rect = BoundingRect();
++  uint32_t rects_seed = 0;
++  if (GetHyperionRectsSeed(&rects_seed)) {
++    PerturbHyperionRect(rect, rects_seed);
++  }
++  return DOMRect::FromRectF(rect);
+ }
+ 
+ // TODO(editing-dev): We should make
+diff --git a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+index 5561714..490c4dc 100644
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+@@ -4,7 +4,12 @@
+ 
+ #include "third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h"
+ 
++#include <algorithm>
++#include <cmath>
++
++#include "base/command_line.h"
+ #include "base/location.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "build/build_config.h"
+@@ -529,6 +534,40 @@ bool CanvasAsyncBlobCreator::InitializeEncoder(double quality) {
+   if (fail_encoder_initialization_for_test_) {
+     return false;
+   }
++
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  double seed_val = 0.0;
++  if (cmd && cmd->HasSwitch("fingerprint-canvas-seed") &&
++      base::StringToDouble(cmd->GetSwitchValueASCII("fingerprint-canvas-seed"),
++                           &seed_val) &&
++      seed_val != 0.0 && src_data_.info().bytesPerPixel() == 4) {
++    SkBitmap noised_bitmap;
++    if (noised_bitmap.tryAllocPixels(src_data_.info()) &&
++        src_data_.readPixels(noised_bitmap.pixmap(), 0, 0)) {
++      SkPixmap pm = noised_bitmap.pixmap();
++      uint8_t* pixels = static_cast<uint8_t*>(pm.writable_addr());
++      int w = pm.width();
++      int h = pm.height();
++      size_t rBytes = pm.rowBytes();
++      int seed_int = static_cast<int>(std::abs(seed_val) * 1000000.0);
++      for (int y = 0; y < h; y += 4) {
++        uint8_t* row = pixels + y * rBytes;
++        for (int x = 0; x < w; x += 4) {
++          uint8_t* px = row + x * 4;
++          if (px[3] > 10) {
++            int shift = (((x * 31 + y * 17) ^ seed_int) % 3) - 1;
++            int val = static_cast<int>(px[0]) + shift;
++            px[0] = static_cast<uint8_t>(std::clamp(val, 0, 255));
++          }
++        }
++      }
++      noised_bitmap.setImmutable();
++      sk_sp<SkImage> noised_img = noised_bitmap.asImage();
++      if (noised_img && noised_img->peekPixels(&src_data_)) {
++        skia_image_ = std::move(noised_img);
++      }
++    }
++  }
+   if (mime_type_ == kMimeTypeJpeg) {
+     SkJpegEncoder::Options options;
+     options.fQuality = ImageEncoder::ComputeJpegQuality(quality);
+diff --git a/third_party/blink/renderer/core/html/canvas/text_metrics.cc b/third_party/blink/renderer/core/html/canvas/text_metrics.cc
+index a78150b..d3165c7 100644
+--- a/third_party/blink/renderer/core/html/canvas/text_metrics.cc
++++ b/third_party/blink/renderer/core/html/canvas/text_metrics.cc
+@@ -4,7 +4,11 @@
+ 
+ #include "third_party/blink/renderer/core/html/canvas/text_metrics.h"
+ 
++#include <cmath>
++
++#include "base/command_line.h"
+ #include "base/numerics/checked_math.h"
++#include "base/strings/string_number_conversions.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_canvas_text_align.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_canvas_text_baseline.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_text_cluster_options.h"
+@@ -139,6 +143,31 @@ void TextMetrics::Update(const Font* font,
+   font_bounding_box_descent_ = descent + baseline_y;
+   actual_bounding_box_ascent_ = -glyph_bounds.y() - baseline_y;
+   actual_bounding_box_descent_ = glyph_bounds.bottom() + baseline_y;
++
++  if (width_ > 0.0) {
++    auto* cmd = base::CommandLine::ForCurrentProcess();
++    double seed_val = 0.0;
++    if (cmd && cmd->HasSwitch("fingerprint-rects-seed") &&
++        base::StringToDouble(
++            cmd->GetSwitchValueASCII("fingerprint-rects-seed"), &seed_val) &&
++        seed_val != 0.0) {
++      uint32_t seed_int = static_cast<uint32_t>(std::abs(seed_val) * 10000000.0);
++      uint32_t w_q = static_cast<uint32_t>(std::round(width_ * 100.0));
++      uint32_t hash = (w_q * 73856093u) ^
++                      (static_cast<uint32_t>(text_.length()) * 19349663u) ^
++                      (seed_int * 83492791u);
++      hash ^= hash >> 16;
++      hash *= 0x45d9f3bu;
++      hash ^= hash >> 16;
++      double dw = (static_cast<int>(hash % 101u) - 50) * 0.00001;
++      double da = (static_cast<int>((hash >> 8) % 5u) - 2) * 0.0001;
++      double dd = (static_cast<int>((hash >> 16) % 5u) - 2) * 0.0001;
++      width_ = std::max(0.0, width_ + dw);
++      actual_bounding_box_right_ += dw;
++      actual_bounding_box_ascent_ += da;
++      actual_bounding_box_descent_ += dd;
++    }
++  }
+   // TODO(kojii): We use normalized sTypoAscent/Descent here, but this should be
+   // revisited when the spec evolves.
+   const FontHeight normalized_typo_metrics =
+diff --git a/third_party/blink/renderer/core/timezone/timezone_controller.cc b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+index 270c78b..87db08d 100644
+--- a/third_party/blink/renderer/core/timezone/timezone_controller.cc
++++ b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/core/timezone/timezone_controller.h"
+ 
++#include <string_view>
++
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+@@ -105,6 +107,30 @@ TimeZoneController::~TimeZoneController() = default;
+ 
+ // static
+ void TimeZoneController::Init() {
++  if (auto* cmd = base::CommandLine::ForCurrentProcess()) {
++    if (cmd->HasSwitch("fingerprint-timezone")) {
++      std::string tz_str = cmd->GetSwitchValueASCII("fingerprint-timezone");
++      if (!tz_str.empty()) {
++        std::unique_ptr<icu::TimeZone> timezone(icu::TimeZone::createTimeZone(
++            icu::UnicodeString(tz_str.c_str(), -1, US_INV)));
++        if (timezone && *timezone != icu::TimeZone::getUnknown()) {
++          base::AutoLock locker(instance().lock_);
++          icu::TimeZone::adoptDefault(timezone.release());
++          String tz = String::FromUtf8(std::string_view(tz_str));
++          instance().override_timezone_id_ = tz;
++          instance().host_timezone_id_ = tz;
++          if (IsMainThread() && Thread::MainThread() &&
++              Thread::MainThread()->Scheduler() &&
++              Thread::MainThread()->Scheduler()->ToMainThreadScheduler()) {
++            NotifyTimezoneChangeOnMainThread();
++          }
++          WorkerThread::CallOnAllWorkerThreads(&NotifyTimezoneChangeOnWorkerThread,
++                                               TaskType::kInternalDefault);
++          return;
++        }
++      }
++    }
++  }
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           blink::switches::kTopChromeWebUI) &&
+       base::FeatureList::IsEnabled(features::kWebUIBypassMojoConnections)) {
+diff --git a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection_handler.cc b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection_handler.cc
+index f35722a..c6a1bce 100644
+--- a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection_handler.cc
++++ b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection_handler.cc
+@@ -17,6 +17,9 @@
+ #include <vector>
+ 
+ #include "base/check.h"
++#include "base/command_line.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
+ #include "base/check_op.h"
+ #include "base/containers/span.h"
+ #include "base/feature_list.h"
+@@ -126,8 +129,128 @@ RTCSessionDescriptionPlatform* CreateWebKitSessionDescription(
+       String::FromUtf8(type), String::FromUtf8(sdp));
+ }
+ 
++bool IsHyperionIpv4Literal(std::string_view token) {
++  if (token.empty() || token.size() > 15) {
++    return false;
++  }
++  int dots = 0;
++  int part_val = 0;
++  int part_len = 0;
++  for (char ch : token) {
++    if (ch == '.') {
++      if (part_len == 0 || part_val > 255) return false;
++      dots++;
++      part_val = 0;
++      part_len = 0;
++    } else if (ch >= '0' && ch <= '9') {
++      part_val = part_val * 10 + (ch - '0');
++      part_len++;
++      if (part_len > 3 || part_val > 255) return false;
++    } else {
++      return false;
++    }
++  }
++  return dots == 3 && part_len > 0 && part_val <= 255;
++}
++
++bool IsHyperionMaskCandidateIp(std::string_view token) {
++  if (token.empty() || token == "0.0.0.0" || token == "::" ||
++      token == "::1" || base::EndsWith(token, ".local", base::CompareCase::INSENSITIVE_ASCII)) {
++    return false;
++  }
++  if (IsHyperionIpv4Literal(token)) {
++    return !base::StartsWith(token, "127.");
++  }
++  if (token.find(':') != std::string_view::npos && token.find(' ') == std::string_view::npos) {
++    for (char ch : token) {
++      bool ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
++                (ch >= 'A' && ch <= 'F') || ch == ':' || ch == '.';
++      if (!ok) return false;
++    }
++    return true;
++  }
++  return false;
++}
++
++std::string MaskHyperionWebRtcLine(std::string_view line,
++                                   const std::string& spoofed_ip,
++                                   bool spoof_is_v6) {
++  std::string_view clean = line;
++  std::string_view trailing;
++  if (base::EndsWith(clean, "\r")) {
++    clean.remove_suffix(1);
++    trailing = "\r";
++  }
++  std::vector<std::string> parts = base::SplitString(
++      clean, " ", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  bool changed = false;
++
++  if (base::StartsWith(clean, "o=") && parts.size() >= 6 &&
++      parts[3] == "IN" && (parts[4] == "IP4" || parts[4] == "IP6") &&
++      IsHyperionMaskCandidateIp(parts[5])) {
++    parts[4] = spoof_is_v6 ? "IP6" : "IP4";
++    parts[5] = spoofed_ip;
++    changed = true;
++  } else if (base::StartsWith(clean, "c=IN ") && parts.size() >= 3 &&
++             (parts[1] == "IP4" || parts[1] == "IP6")) {
++    size_t slash = parts[2].find('/');
++    std::string_view addr = slash == std::string::npos
++                                ? std::string_view(parts[2])
++                                : std::string_view(parts[2]).substr(0, slash);
++    if (IsHyperionMaskCandidateIp(addr)) {
++      std::string suffix =
++          slash == std::string::npos ? std::string() : parts[2].substr(slash);
++      parts[1] = spoof_is_v6 ? "IP6" : "IP4";
++      parts[2] = spoofed_ip + suffix;
++      changed = true;
++    }
++  } else if (base::StartsWith(clean, "a=candidate:") ||
++             base::StartsWith(clean, "candidate:")) {
++    if (parts.size() >= 6 && IsHyperionMaskCandidateIp(parts[4])) {
++      parts[4] = spoofed_ip;
++      changed = true;
++    }
++    for (size_t i = 6; i + 1 < parts.size(); ++i) {
++      if (parts[i] == "raddr" && IsHyperionMaskCandidateIp(parts[i + 1])) {
++        parts[i + 1] = spoofed_ip;
++        changed = true;
++        ++i;
++      }
++    }
++  }
++
++  if (!changed) {
++    return std::string(line);
++  }
++  return base::JoinString(parts, " ") + std::string(trailing);
++}
++
++std::string MaskHyperionWebRtcText(const std::string& input) {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch("fingerprint-webrtc-ip")) {
++    return input;
++  }
++  std::string spoofed_ip = cmd->GetSwitchValueASCII("fingerprint-webrtc-ip");
++  if (spoofed_ip.empty()) {
++    return input;
++  }
++  bool spoof_is_v6 = spoofed_ip.find(':') != std::string::npos;
++  std::vector<std::string_view> lines = base::SplitStringPiece(
++      input, "\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  std::string out;
++  out.reserve(input.size() + 32);
++  for (size_t i = 0; i < lines.size(); ++i) {
++    if (i > 0) {
++      out.push_back('\n');
++    }
++    out.append(MaskHyperionWebRtcLine(lines[i], spoofed_ip, spoof_is_v6));
++  }
++  return out;
++}
++
+ RTCSessionDescriptionPlatform* CreateWebKitSessionDescription(
+-    const webrtc::SessionDescriptionInterface* native_desc) {
++    const webrtc::SessionDescriptionInterface* native_desc,
++    bool mask_local_ips = false) {
+   if (!native_desc) {
+     LOG(ERROR) << "Native session description is null.";
+     return nullptr;
+@@ -138,6 +261,9 @@ RTCSessionDescriptionPlatform* CreateWebKitSessionDescription(
+     LOG(ERROR) << "Failed to get SDP string of native session description.";
+     return nullptr;
+   }
++  if (mask_local_ips) {
++    sdp = MaskHyperionWebRtcText(sdp);
++  }
+ 
+   return CreateWebKitSessionDescription(sdp, native_desc->type());
+ }
+@@ -209,7 +335,7 @@ class CreateSessionDescriptionRequest
+     }
+ 
+     webkit_request_->RequestSucceeded(
+-        CreateWebKitSessionDescription(desc.get()));
++        CreateWebKitSessionDescription(desc.get(), /*mask_local_ips=*/true));
+     webkit_request_ = nullptr;
+   }
+   void OnFailure(webrtc::RTCError error) override {
+@@ -1829,10 +1955,12 @@ void RTCPeerConnectionHandler::OnSessionDescriptionsUpdated(
+   }
+   client_on_stack->DidChangeSessionDescriptions(
+       pending_local_description
+-          ? CreateWebKitSessionDescription(pending_local_description.get())
++          ? CreateWebKitSessionDescription(pending_local_description.get(),
++                                           /*mask_local_ips=*/true)
+           : nullptr,
+       current_local_description
+-          ? CreateWebKitSessionDescription(current_local_description.get())
++          ? CreateWebKitSessionDescription(current_local_description.get(),
++                                           /*mask_local_ips=*/true)
+           : nullptr,
+       pending_remote_description
+           ? CreateWebKitSessionDescription(pending_remote_description.get())
+@@ -2005,8 +2133,9 @@ void RTCPeerConnectionHandler::OnIceCandidate(const String& sdp,
+   }
+   TRACE_EVENT0("webrtc", "RTCPeerConnectionHandler::OnIceCandidateImpl");
+   // This line can cause garbage collection.
++  String masked_sdp = String::FromUtf8(MaskHyperionWebRtcText(sdp.Utf8()));
+   auto* platform_candidate = MakeGarbageCollected<RTCIceCandidatePlatform>(
+-      sdp, sdp_mid, sdp_mline_index, usernameFragment, url);
++      masked_sdp, sdp_mid, sdp_mline_index, usernameFragment, url);
+   if (!is_closed_ && client_on_stack) {
+     client_on_stack->DidGenerateICECandidate(platform_candidate);
+   }
+diff --git a/third_party/blink/renderer/modules/webaudio/realtime_analyser.cc b/third_party/blink/renderer/modules/webaudio/realtime_analyser.cc
+index 3a6e46a..f5227b0 100644
+--- a/third_party/blink/renderer/modules/webaudio/realtime_analyser.cc
++++ b/third_party/blink/renderer/modules/webaudio/realtime_analyser.cc
+@@ -31,7 +31,11 @@
+ #include <bit>
+ #include <complex>
+ 
++#include <cmath>
++
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
++#include "base/strings/string_number_conversions.h"
+ #include "media/base/audio_bus.h"
+ #include "third_party/blink/renderer/platform/audio/audio_bus.h"
+ #include "third_party/blink/renderer/platform/audio/audio_utilities.h"
+@@ -69,6 +73,34 @@ float EnsureFinite(float x, float default_value) {
+   return std::isfinite(x) ? x : default_value;
+ }
+ 
++bool GetHyperionAudioSeed(double* out_seed, uint32_t* out_int) {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch("fingerprint-audio-seed")) {
++    return false;
++  }
++  double seed_val = 0.0;
++  if (!base::StringToDouble(
++          cmd->GetSwitchValueASCII("fingerprint-audio-seed"), &seed_val) ||
++      seed_val == 0.0) {
++    return false;
++  }
++  if (out_seed) {
++    *out_seed = seed_val;
++  }
++  if (out_int) {
++    *out_int = static_cast<uint32_t>(std::abs(seed_val) * 10000000.0);
++  }
++  return true;
++}
++
++uint32_t AudioNoiseHash(uint32_t index, uint32_t seed_int) {
++  uint32_t h = (index * 2654435761u) ^ (seed_int * 83492791u);
++  h ^= h >> 16;
++  h *= 0x45d9f3bu;
++  h ^= h >> 16;
++  return h;
++}
++
+ }  // namespace
+ 
+ RealtimeAnalyser::RealtimeAnalyser() : fft_size_(kDefaultFFTSize) {}
+@@ -124,11 +156,21 @@ void RealtimeAnalyser::GetFloatFrequencyData(DOMFloat32Array* destination_array,
+   const size_t source_length = magnitude_buffer_.size();
+   const size_t len = std::min(source_length, destination_array->length());
+   if (len > 0) {
++    double audio_seed = 0.0;
++    uint32_t audio_seed_int = 0;
++    bool has_audio_seed = GetHyperionAudioSeed(&audio_seed, &audio_seed_int);
+     base::span<float> destination = destination_array->AsSpan();
+     for (unsigned i = 0; i < len; ++i) {
+       const float linear_value = magnitude_buffer_[i];
+       const double db_mag = audio_utilities::LinearToDecibels(linear_value);
+-      destination[i] = static_cast<float>(db_mag);
++      float val = static_cast<float>(db_mag);
++      if (has_audio_seed && std::isfinite(val)) {
++        uint32_t h = AudioNoiseHash(i, audio_seed_int);
++        float delta = ((static_cast<int>(h % 2001u) - 1000) / 1000.0f) *
++                      static_cast<float>(audio_seed);
++        val += delta;
++      }
++      destination[i] = val;
+     }
+   }
+ }
+@@ -157,6 +199,9 @@ void RealtimeAnalyser::GetByteFrequencyData(DOMUint8Array* destination_array,
+                                        : 1.0 / (max_decibels_ - min_decibels_);
+     const double min_decibels = min_decibels_;
+ 
++    double audio_seed = 0.0;
++    uint32_t audio_seed_int = 0;
++    bool has_audio_seed = GetHyperionAudioSeed(&audio_seed, &audio_seed_int);
+     base::span<unsigned char> destination = destination_array->AsSpan();
+     for (unsigned i = 0; i < len; ++i) {
+       const float linear_value = magnitude_buffer_[i];
+@@ -168,8 +213,15 @@ void RealtimeAnalyser::GetByteFrequencyData(DOMUint8Array* destination_array,
+           UCHAR_MAX * (db_mag - min_decibels) * range_scale_factor;
+ 
+       // Clip to valid range.
+-      destination[i] =
++      unsigned char bval =
+           static_cast<unsigned char>(ClampTo(scaled_value, 0, UCHAR_MAX));
++      if (has_audio_seed && bval > 1 && bval < 254) {
++        uint32_t h = AudioNoiseHash(i, audio_seed_int);
++        if ((h % 32u) == 0u) {
++          bval = static_cast<unsigned char>(bval + (((h >> 5) & 1u) ? 1 : -1));
++        }
++      }
++      destination[i] = bval;
+     }
+   }
+ }
+@@ -188,6 +240,9 @@ void RealtimeAnalyser::GetFloatTimeDomainData(
+ 
+     const unsigned write_index = GetWriteIndex();
+ 
++    double audio_seed = 0.0;
++    uint32_t audio_seed_int = 0;
++    bool has_audio_seed = GetHyperionAudioSeed(&audio_seed, &audio_seed_int);
+     base::span<float> destination = destination_array->AsSpan();
+     for (unsigned i = 0; i < len; ++i) {
+       // Buffer access is protected due to modulo operation.
+@@ -195,6 +250,12 @@ void RealtimeAnalyser::GetFloatTimeDomainData(
+           input_buffer_[(i + write_index - fft_size + kInputBufferSize) %
+                         kInputBufferSize];
+ 
++      if (has_audio_seed && value != 0.0f && std::isfinite(value)) {
++        uint32_t h = AudioNoiseHash(i, audio_seed_int);
++        float delta = ((static_cast<int>(h % 2001u) - 1000) / 1000.0f) *
++                      static_cast<float>(audio_seed * 0.1);
++        value += delta;
++      }
+       destination[i] = value;
+     }
+   }
+@@ -213,6 +274,9 @@ void RealtimeAnalyser::GetByteTimeDomainData(DOMUint8Array* destination_array) {
+ 
+     const unsigned write_index = GetWriteIndex();
+ 
++    double audio_seed = 0.0;
++    uint32_t audio_seed_int = 0;
++    bool has_audio_seed = GetHyperionAudioSeed(&audio_seed, &audio_seed_int);
+     base::span<unsigned char> destination = destination_array->AsSpan();
+     for (unsigned i = 0; i < len; ++i) {
+       // Buffer access is protected due to modulo operation.
+@@ -224,8 +288,15 @@ void RealtimeAnalyser::GetByteTimeDomainData(DOMUint8Array* destination_array) {
+       const double scaled_value = 128 * (value + 1);
+ 
+       // Clip to valid range.
+-      destination[i] =
++      unsigned char bval =
+           static_cast<unsigned char>(ClampTo(scaled_value, 0, UCHAR_MAX));
++      if (has_audio_seed && value != 0.0f && bval > 1 && bval < 254) {
++        uint32_t h = AudioNoiseHash(i, audio_seed_int);
++        if ((h % 32u) == 0u) {
++          bval = static_cast<unsigned char>(bval + (((h >> 5) & 1u) ? 1 : -1));
++        }
++      }
++      destination[i] = bval;
+     }
+   }
+ }
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+index bcf32f4..237d510 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -5734,6 +5734,38 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
+     }
+     ContextGL()->ReadPixels(x, y, width, height, format, type, data);
+   }
++
++  if (format == GL_RGBA && type == GL_UNSIGNED_BYTE && width > 0 && height > 0 &&
++      data && !buffer.has_value()) {
++    auto* cmd = base::CommandLine::ForCurrentProcess();
++    double seed_val = 0.0;
++    if (cmd && cmd->HasSwitch("fingerprint-canvas-seed") &&
++        base::StringToDouble(
++            cmd->GetSwitchValueASCII("fingerprint-canvas-seed"), &seed_val) &&
++        seed_val != 0.0) {
++      base::CheckedNumeric<size_t> expected_bytes = static_cast<size_t>(width);
++      expected_bytes *= static_cast<size_t>(height);
++      expected_bytes *= 4u;
++      if (expected_bytes.IsValid() &&
++          expected_bytes.ValueOrDie() <= buffer_size.ValueOrDie()) {
++        int seed_int = static_cast<int>(std::abs(seed_val) * 1000000.0);
++        for (GLsizei ry = 0; ry < height; ry += 4) {
++          for (GLsizei rx = 0; rx < width; rx += 4) {
++            size_t idx =
++                (static_cast<size_t>(ry) * static_cast<size_t>(width) +
++                 static_cast<size_t>(rx)) *
++                4u;
++            uint8_t* px = UNSAFE_TODO(data + idx);
++            if (px[3] > 10) {
++              int shift = (((rx * 31 + ry * 17) ^ seed_int) % 3) - 1;
++              int val = static_cast<int>(px[0]) + shift;
++              px[0] = static_cast<uint8_t>(std::clamp(val, 0, 255));
++            }
++          }
++        }
++      }
++    }
++  }
+ }
+ 
+ void WebGLRenderingContextBase::RenderbufferStorageImpl(
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+index 5d35a35..38924b1 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+@@ -4,6 +4,11 @@
+ 
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter.h"
+ 
++#include "base/command_line.h"
++#include <string_view>
++
++#include "base/strings/string_util.h"
++
+ #include "services/metrics/public/cpp/ukm_builders.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_object_builder.h"
+@@ -116,6 +121,29 @@ GPUAdapter::GPUAdapter(
+ 
+   features_ = MakeFeatureNameSet(GetHandle());
+ 
++  if (auto* cmd = base::CommandLine::ForCurrentProcess()) {
++    if (cmd->HasSwitch("fingerprint-webgpu-vendor")) {
++      std::string v = cmd->GetSwitchValueASCII("fingerprint-webgpu-vendor");
++      if (!v.empty()) {
++        vendor_ = String::FromUtf8(std::string_view(v));
++      }
++    }
++    if (cmd->HasSwitch("fingerprint-webgpu-arch")) {
++      std::string a = cmd->GetSwitchValueASCII("fingerprint-webgpu-arch");
++      if (!a.empty()) {
++        architecture_ = String::FromUtf8(std::string_view(a));
++      }
++    }
++    if (cmd->HasSwitch("fingerprint-webgpu-device")) {
++      std::string d = cmd->GetSwitchValueASCII("fingerprint-webgpu-device");
++      device_ = String::FromUtf8(std::string_view(d));
++    }
++    if (cmd->HasSwitch("fingerprint-webgpu-description")) {
++      std::string desc = cmd->GetSwitchValueASCII("fingerprint-webgpu-description");
++      description_ = String::FromUtf8(std::string_view(desc));
++    }
++  }
++
+   GPUSupportedLimits::ComboLimits limits;
+   GetHandle().GetLimits(limits.GetLinked());
+   limits_ = MakeGarbageCollected<GPUSupportedLimits>(limits);
+@@ -125,6 +153,21 @@ GPUAdapter::GPUAdapter(
+ 
+ GPUAdapterInfo* GPUAdapter::CreateAdapterInfoForAdapter() {
+   bool is_fallback_adapter = adapter_type_ == wgpu::AdapterType::CPU;
++  bool has_fp_device = false;
++  bool has_fp_description = false;
++  if (auto* cmd = base::CommandLine::ForCurrentProcess()) {
++    if (cmd->HasSwitch("fingerprint-webgpu-fallback")) {
++      std::string fb = base::ToLowerASCII(
++          cmd->GetSwitchValueASCII("fingerprint-webgpu-fallback"));
++      if (fb == "false" || fb == "0") {
++        is_fallback_adapter = false;
++      } else if (fb == "true" || fb == "1") {
++        is_fallback_adapter = true;
++      }
++    }
++    has_fp_device = cmd->HasSwitch("fingerprint-webgpu-device");
++    has_fp_description = cmd->HasSwitch("fingerprint-webgpu-description");
++  }
+ 
+   GPUAdapterInfo* info;
+   if (RuntimeEnabledFeatures::WebGPUDeveloperFeaturesEnabled()) {
+@@ -146,7 +189,8 @@ GPUAdapterInfo* GPUAdapter::CreateAdapterInfoForAdapter() {
+   } else {
+     info = MakeGarbageCollected<GPUAdapterInfo>(
+         vendor_, architecture_, subgroup_min_size_, subgroup_max_size_,
+-        is_fallback_adapter);
++        is_fallback_adapter, has_fp_device ? device_ : String(),
++        has_fp_description ? description_ : String());
+   }
+ 
+   // SAFETY: Required from caller
+diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+index 05f92c5..ef1d5ac 100644
+--- a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+@@ -51,6 +51,49 @@
+ 
+ namespace blink {
+ 
++namespace {
++
++bool GetCanvasNoiseSeed(double* out_seed) {
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch("fingerprint-canvas-seed")) {
++    return false;
++  }
++  double seed_val = 0.0;
++  if (!base::StringToDouble(
++          cmd->GetSwitchValueASCII("fingerprint-canvas-seed"), &seed_val) ||
++      seed_val == 0.0) {
++    return false;
++  }
++  if (out_seed) {
++    *out_seed = seed_val;
++  }
++  return true;
++}
++
++void ApplyHyperionCanvasNoise(SkPixmap& pixmap, double seed_val) {
++  if (pixmap.info().bytesPerPixel() != 4 || !pixmap.writable_addr()) {
++    return;
++  }
++  int seed_int = static_cast<int>(std::abs(seed_val) * 1000000.0);
++  uint8_t* pixels = static_cast<uint8_t*>(pixmap.writable_addr());
++  int w = pixmap.width();
++  int h = pixmap.height();
++  size_t rBytes = pixmap.rowBytes();
++  for (int y = 0; y < h; y += 4) {
++    uint8_t* row = pixels + y * rBytes;
++    for (int x = 0; x < w; x += 4) {
++      uint8_t* p = row + x * 4;
++      if (p[3] > 10) {
++        int shift = (((x * 31 + y * 17) ^ seed_int) % 3) - 1;
++        int val = static_cast<int>(p[0]) + shift;
++        p[0] = static_cast<uint8_t>(std::clamp(val, 0, 255));
++      }
++    }
++  }
++}
++
++}  // namespace
++
+ ImageDataBuffer::ImageDataBuffer(scoped_refptr<StaticBitmapImage> image) {
+   if (!image)
+     return;
+@@ -102,29 +145,9 @@ ImageDataBuffer::ImageDataBuffer(scoped_refptr<StaticBitmapImage> image) {
+       return;
+     }
+ 
+-    if (has_canvas_seed) {
+-      std::string seed_str = cmd->GetSwitchValueASCII("fingerprint-canvas-seed");
+-      double seed_val = 0.0;
+-      if (base::StringToDouble(seed_str, &seed_val) && seed_val != 0.0) {
+-        int seed_int = static_cast<int>(std::abs(seed_val) * 1000000.0);
+-        uint8_t* pixels = static_cast<uint8_t*>(pixmap_.writable_addr());
+-        int w = pixmap_.width();
+-        int h = pixmap_.height();
+-        size_t rBytes = pixmap_.rowBytes();
+-        if (info.bytesPerPixel() == 4) {
+-          for (int y = 0; y < h; y += 4) {
+-            uint8_t* row = pixels + y * rBytes;
+-            for (int x = 0; x < w; x += 4) {
+-              uint8_t* p = row + x * 4;
+-              if (p[3] > 10) {
+-                int shift = (((x * 31 + y * 17) ^ seed_int) % 3) - 1;
+-                int val = static_cast<int>(p[0]) + shift;
+-                p[0] = static_cast<uint8_t>(std::clamp(val, 0, 255));
+-              }
+-            }
+-          }
+-        }
+-      }
++    double seed_val = 0.0;
++    if (has_canvas_seed && GetCanvasNoiseSeed(&seed_val)) {
++      ApplyHyperionCanvasNoise(pixmap_, seed_val);
+     }
+ 
+     MSAN_CHECK_MEM_IS_INITIALIZED(pixmap_.addr(), pixmap_.computeByteSize());
+@@ -151,6 +174,26 @@ ImageDataBuffer::ImageDataBuffer(const SkPixmap& pixmap)
+     DLOG(WARNING) << "Encoding image without prior color space or alpha "
+                      "conversion; precision or colors may be lost.";
+   }
++  double seed_val = 0.0;
++  if (is_valid_ && GetCanvasNoiseSeed(&seed_val) &&
++      pixmap_.info().bytesPerPixel() == 4) {
++    const SkImageInfo& info = pixmap_.info();
++    const size_t row_bytes = info.minRowBytes();
++    const size_t size = info.computeByteSize(row_bytes);
++    if (!SkImageInfo::ByteSizeOverflowed(size) && size > 0) {
++      sk_sp<SkData> data = SkData::MakeUninitialized(size);
++      if (data &&
++          pixmap_.readPixels(info, data->writable_data(), row_bytes, 0, 0)) {
++        SkPixmap noised(info, data->writable_data(), row_bytes);
++        ApplyHyperionCanvasNoise(noised, seed_val);
++        sk_sp<SkImage> img =
++            SkImages::RasterFromData(info, std::move(data), row_bytes);
++        if (img && img->peekPixels(&pixmap_)) {
++          retained_image_ = std::move(img);
++        }
++      }
++    }
++  }
+ }
+ 
+ std::unique_ptr<ImageDataBuffer> ImageDataBuffer::Create(

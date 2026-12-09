@@ -78,6 +78,7 @@
       "!bundle/**",
       "!assets/demos/**",
       "!assets/screenshots/**",
+      "!fonts/**",
       "!scripts/**",
       "!*.py"
     ],
@@ -85,6 +86,13 @@
       {
         "from": "bundle/chrome",
         "to": "chrome",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "fonts",
+        "to": "fonts",
         "filter": [
           "**/*"
         ]

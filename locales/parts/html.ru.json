@@ -110,11 +110,7 @@
     "sizeInfo": "0 МБ / 0 МБ",
     "speedInfo": "0 МБ/с",
     "langTitle": "Язык интерфейса",
-    "langLabel": "Язык интерфейса приложения:",
-    "chromeEngineTitle": "Ядро браузера (Chromium)",
-    "chromePathLabel": "Путь к исполняемому файлу:",
-    "selectChromeBtn": "Указать путь к Chrome...",
-    "rescanChromeBtn": "Найти автоматически"
+    "langLabel": "Язык интерфейса приложения:"
   },
   "common": {
     "osLabel": "Операционная система",

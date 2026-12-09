@@ -40,6 +40,7 @@ function normalizeGeoResponse(providerName, raw) {
 
   if (providerName === 'ip-api') {
     if (raw.status !== 'success' || !raw.query) return null;
+    const hasCoords = Number.isFinite(raw.lat) && Number.isFinite(raw.lon);
     return {
       status: 'success',
       provider: 'ip-api',
@@ -48,12 +49,14 @@ function normalizeGeoResponse(providerName, raw) {
       countryCode: raw.countryCode || '',
       city: raw.city || '',
       timezone: raw.timezone || '',
-      isp: raw.isp || raw.org || ''
+      isp: raw.isp || raw.org || '',
+      ...(hasCoords ? { lat: raw.lat, lon: raw.lon } : {})
     };
   }
 
   if (providerName === 'ipwho.is') {
     if (raw.success !== true || !raw.ip) return null;
+    const hasCoords = Number.isFinite(raw.latitude) && Number.isFinite(raw.longitude);
     return {
       status: 'success',
       provider: 'ipwho.is',
@@ -62,12 +65,23 @@ function normalizeGeoResponse(providerName, raw) {
       countryCode: raw.country_code || '',
       city: raw.city || '',
       timezone: (raw.timezone && raw.timezone.id) || (typeof raw.timezone === 'string' ? raw.timezone : ''),
-      isp: (raw.connection && (raw.connection.isp || raw.connection.org)) || ''
+      isp: (raw.connection && (raw.connection.isp || raw.connection.org)) || '',
+      ...(hasCoords ? { lat: raw.latitude, lon: raw.longitude } : {})
     };
   }
 
   if (providerName === 'ipinfo.io') {
     if (!raw.ip || !raw.country) return null;
+    let lat = null;
+    let lon = null;
+    if (typeof raw.loc === 'string') {
+      const locParts = raw.loc.split(',').map(s => Number(s.trim()));
+      if (locParts.length >= 2 && Number.isFinite(locParts[0]) && Number.isFinite(locParts[1])) {
+        lat = locParts[0];
+        lon = locParts[1];
+      }
+    }
+    const hasCoords = lat !== null && lon !== null;
     return {
       status: 'success',
       provider: 'ipinfo.io',
@@ -76,7 +90,8 @@ function normalizeGeoResponse(providerName, raw) {
       countryCode: raw.country || '',
       city: raw.city || '',
       timezone: raw.timezone || '',
-      isp: raw.org || ''
+      isp: raw.org || '',
+      ...(hasCoords ? { lat, lon } : {})
     };
   }
 

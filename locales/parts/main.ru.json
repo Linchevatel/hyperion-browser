@@ -1,14 +1,10 @@
 {
   "dialog": {
-    "pickExtensionFolder": "Выберите распакованную папку расширения",
-    "selectChromeTitle": "Выберите исполняемый файл Chrome / Chromium",
-    "filterExe": "Исполняемые файлы (*.exe)",
-    "filterAll": "Все файлы",
-    "filterExecutables": "Исполняемые файлы"
+    "pickExtensionFolder": "Выберите распакованную папку расширения"
   },
   "err": {
     "profileNotFound": "Профиль не найден",
-    "chromeNotFound": "Исполняемый файл браузера ({binName}) не найден.\nУкажите путь к Chrome в разделе «Настройки» или установите Google Chrome.",
+    "chromeNotFound": "Исполняемый файл браузера ({binName}) не найден.\nПереустановите приложение или установите Google Chrome.",
     "extInstall": "Ошибка установки расширения",
     "extInstallerUnknown": "Неизвестный ответ установщика расширений",
     "manifestNotFound": "Выбранная папка не содержит manifest.json",

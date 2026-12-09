@@ -41,12 +41,6 @@
     "tagPlaceholder": "Например: Crypto, KYC, Warmup..."
   },
   "status": {
-    "checking": "Проверка...",
-    "detected": "Обнаружен",
-    "detectedPatched": "Пропатченный Chromium (C++)",
-    "detectedJsFallback": "Встроенный Chromium (JS-антидетект)",
-    "notFound": "Не найден",
-    "notDefined": "Не определен",
     "chromeMissing": "Ядро Chrome не найдено",
     "online": "В СЕТИ"
   },
@@ -148,8 +142,6 @@
   },
   "settings": {
     "browserCoreNotFound": "Ядро браузера не найдено. Проверьте установку или обновите программу.",
-    "chromePathUpdated": "Путь к исполняемому файлу Chrome обновлен",
-    "chromeRescanned": "Ядро браузера определено автоматически",
     "saved": "Настройки сохранены",
     "cacheCleared": "Кэш успешно очищен для {count} профилей.",
     "backupSaved": "Резервная копия сохранена в файл: {path}",

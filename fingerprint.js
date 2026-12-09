@@ -849,6 +849,106 @@ function getKitDictionaries() {
   return out;
 }
 
+function deriveRectsSeed(seedStr) {
+  const rectsHash = crypto.createHash('sha256').update(String(seedStr || '') + '|rects').digest('hex');
+  const sRect = parseInt(rectsHash.slice(0, 8), 16) >>> 0;
+  return Number((((sRect % 9999) + 1) / 10000).toFixed(4));
+}
+
+function deriveWebGpuProfile(gpuInfo, osName = 'windows') {
+  const vendorStr = String((gpuInfo && (gpuInfo.vendor || gpuInfo.unmasked_vendor)) || '');
+  const rendererStr = String((gpuInfo && (gpuInfo.renderer || gpuInfo.unmasked_renderer)) || '');
+  const combined = `${vendorStr} ${rendererStr}`.toLowerCase();
+
+  if (combined.includes('swiftshader') || combined.includes('llvmpipe') || combined.includes('software')) {
+    return { vendor: 'google', architecture: 'swiftshader', is_fallback: false };
+  }
+  if (combined.includes('apple')) {
+    let arch = 'metal-3';
+    if (/\bm1\b/.test(combined)) arch = 'apple-m1';
+    else if (/\bm2\b/.test(combined)) arch = 'apple-m2';
+    else if (/\bm3\b/.test(combined)) arch = 'apple-m3';
+    else if (/\bm4\b/.test(combined)) arch = 'apple-m4';
+    return { vendor: 'apple', architecture: arch, is_fallback: false };
+  }
+  if (combined.includes('nvidia') || combined.includes('geforce') || combined.includes('rtx') || combined.includes('gtx')) {
+    let arch = 'ampere';
+    if (/rtx\s*50/.test(combined)) arch = 'blackwell';
+    else if (/rtx\s*40/.test(combined)) arch = 'ada-lovelace';
+    else if (/rtx\s*30/.test(combined)) arch = 'ampere';
+    else if (/rtx\s*20|gtx\s*16/.test(combined)) arch = 'turing';
+    else if (/gtx\s*10|mx[12345]\d0/.test(combined)) arch = 'pascal';
+    else if (/gtx\s*9/.test(combined)) arch = 'maxwell';
+    return { vendor: 'nvidia', architecture: arch, is_fallback: false };
+  }
+  if (combined.includes('amd') || combined.includes('radeon')) {
+    let arch = 'rdna-2';
+    if (/rx\s*7\d00|7\d0m/.test(combined)) arch = 'rdna-3';
+    else if (/rx\s*6\d00|6\d0m/.test(combined)) arch = 'rdna-2';
+    else if (/rx\s*5\d00/.test(combined)) arch = 'rdna-1';
+    else if (/vega|rx\s*5\d0|rx\s*4\d0/.test(combined)) arch = 'gcn-5';
+    return { vendor: 'amd', architecture: arch, is_fallback: false };
+  }
+  if (combined.includes('intel')) {
+    let arch = 'gen-12lp';
+    if (/arc\s*a\d|xe-?hpg/.test(combined)) arch = 'xe-hpg';
+    else if (/uhd\s*6\d0|hd\s*6\d0|hd\s*5\d0|hd graphics\b/.test(combined)) arch = 'gen-9';
+    else if (/iris|xe|uhd\s*7\d0/.test(combined)) arch = 'gen-12lp';
+    return { vendor: 'intel', architecture: arch, is_fallback: false };
+  }
+  if (combined.includes('qualcomm') || combined.includes('adreno')) {
+    return { vendor: 'qualcomm', architecture: 'adreno-700', is_fallback: false };
+  }
+  if (combined.includes('arm') || combined.includes('mali')) {
+    return { vendor: 'arm', architecture: 'valhall', is_fallback: false };
+  }
+
+  const os = String(osName || 'windows').toLowerCase();
+  if (os === 'macos') return { vendor: 'apple', architecture: 'metal-3', is_fallback: false };
+  if (os === 'android' || os === 'ios') return { vendor: 'arm', architecture: 'valhall', is_fallback: false };
+  return { vendor: 'intel', architecture: 'gen-12lp', is_fallback: false };
+}
+
+const OS_FONT_ALLOWLISTS = {
+  windows: [
+    'Arial', 'Arial Black', 'Calibri', 'Cambria', 'Cambria Math', 'Candara',
+    'Comic Sans MS', 'Consolas', 'Constantia', 'Corbel', 'Courier New',
+    'Ebrima', 'Franklin Gothic Medium', 'Gabriola', 'Georgia', 'Impact',
+    'Lucida Console', 'Lucida Sans Unicode', 'Microsoft Sans Serif',
+    'MS Gothic', 'MS PGothic', 'MS UI Gothic', 'MV Boli', 'Palatino Linotype',
+    'Segoe Print', 'Segoe Script', 'Segoe UI', 'Segoe UI Symbol', 'Sylfaen',
+    'Symbol', 'Tahoma', 'Times New Roman', 'Trebuchet MS', 'Verdana',
+    'Webdings', 'Wingdings', 'Yu Gothic'
+  ],
+  macos: [
+    'Andale Mono', 'Arial', 'Arial Black', 'Comic Sans MS', 'Courier New',
+    'Georgia', 'Helvetica', 'Helvetica Neue', 'Impact', 'Lucida Grande',
+    'Menlo', 'Monaco', 'SF Pro Display', 'SF Pro Text', 'Times New Roman',
+    'Trebuchet MS', 'Verdana', 'Webdings'
+  ],
+  linux: [
+    'Andale Mono', 'Arial', 'Comic Sans MS', 'Courier New', 'DejaVu Sans',
+    'DejaVu Sans Mono', 'DejaVu Serif', 'FreeMono', 'FreeSans', 'FreeSerif',
+    'Georgia', 'Impact', 'Liberation Mono', 'Liberation Sans',
+    'Liberation Serif', 'Noto Sans', 'Noto Serif', 'Times New Roman',
+    'Trebuchet MS', 'Ubuntu', 'Verdana', 'Webdings'
+  ],
+  android: [
+    'Arial', 'Courier New', 'Droid Sans', 'Droid Sans Mono', 'Droid Serif',
+    'Noto Sans', 'Noto Serif', 'Roboto', 'Roboto Mono', 'Times New Roman'
+  ],
+  ios: [
+    'Arial', 'Courier New', 'Georgia', 'Helvetica', 'Helvetica Neue',
+    'SF Pro Display', 'SF Pro Text', 'Times New Roman', 'Trebuchet MS',
+    'Verdana'
+  ]
+};
+
+function getFontsForOs(osName = 'windows') {
+  const key = String(osName || 'windows').toLowerCase();
+  return (OS_FONT_ALLOWLISTS[key] || OS_FONT_ALLOWLISTS.windows).slice();
+}
+
 function generateFingerprint(osName = "windows", profileId = null, browserVersion = "155", overrides = {}) {
   osName = (osName || "windows").toLowerCase();
   if (!GPU_PROFILES[osName]) osName = "windows";
@@ -1011,6 +1111,7 @@ function generateFingerprint(osName = "windows", profileId = null, browserVersio
   // Independent canvas and audio seeds — no correlation with GPU or resolution
   const canvasSeed = ((s5 >>> 0) % 100000) / 10000000.0; // range: ~0.000001 – 0.009999
   const audioSeed  = ((s6 >>> 0) % 100000) / 100000000.0; // range: ~0.000000 – 0.000999
+  const rectsSeed  = deriveRectsSeed(seedStr);
 
   // avail_height is in logical (CSS) pixels — OS already handles DPI scaling,
   // so pixelRatio must NOT be applied here.
@@ -1066,12 +1167,16 @@ function generateFingerprint(osName = "windows", profileId = null, browserVersio
       renderer:          gpu.gl_renderer,
       preset:            (kit && kit.webgl && kit.webgl.preset) ? kit.webgl.preset : (gpu.preset || (osName === 'windows' ? 'windows_generic_angle' : null))
     },
+    webgpu:         deriveWebGpuProfile(gpu, osName),
+    fonts:          getFontsForOs(osName),
     kit_id:         kit ? kit.id : null,
     speech_voices:  (kit && kit.speechVoices) ? kit.speechVoices : [],
     canvas_noise: true,
     canvas_seed:  canvasSeed,
     audio_noise:  true,
     audio_seed:   audioSeed,
+    rects_noise:  true,
+    rects_seed:   rectsSeed,
     webrtc_mode:  "proxy_only",
     timezone:     "auto",
     locale:       "ru-RU",
@@ -1121,6 +1226,15 @@ function generateFingerprint(osName = "windows", profileId = null, browserVersio
       if (overrides.webgl.preset !== undefined) {
         fp.webgl.preset = overrides.webgl.preset;
       }
+      if (!overrides.webgpu) {
+        fp.webgpu = deriveWebGpuProfile(fp.webgl, osName);
+      }
+    }
+    if (overrides.webgpu && typeof overrides.webgpu === 'object') {
+      fp.webgpu = { ...fp.webgpu, ...overrides.webgpu };
+    }
+    if (Array.isArray(overrides.fonts) && overrides.fonts.length > 0) {
+      fp.fonts = overrides.fonts.slice();
     }
     if (overrides.client_hints) {
       if (overrides.client_hints.platform) fp.client_hints.platform = overrides.client_hints.platform;
@@ -1135,6 +1249,8 @@ function generateFingerprint(osName = "windows", profileId = null, browserVersio
     if (overrides.start_url) fp.start_url = overrides.start_url;
     if (overrides.canvas_noise !== undefined) fp.canvas_noise = overrides.canvas_noise;
     if (overrides.audio_noise !== undefined) fp.audio_noise = overrides.audio_noise;
+    if (overrides.rects_noise !== undefined) fp.rects_noise = overrides.rects_noise;
+    if (overrides.rects_seed !== undefined) fp.rects_seed = overrides.rects_seed;
   }
 
   return fp;
@@ -1143,6 +1259,9 @@ function generateFingerprint(osName = "windows", profileId = null, browserVersio
 module.exports = {
   generateFingerprint,
   approxDeviceMemory,
+  deriveRectsSeed,
+  deriveWebGpuProfile,
+  getFontsForOs,
   getKitDictionaries,
   GPU_PROFILES,
   RESOLUTIONS,

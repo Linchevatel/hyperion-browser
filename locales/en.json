@@ -39,19 +39,9 @@
     "addTagTitle": "Add tag to profile",
     "tagNameLabel": "Tag name (up to {max} characters):",
     "tagPlaceholder": "For example: Crypto, KYC, Warmup...",
-    "pickExtensionFolder": "Select unpacked extension folder",
-    "selectChromeTitle": "Select Chrome / Chromium executable",
-    "filterExe": "Executable files (*.exe)",
-    "filterAll": "All files",
-    "filterExecutables": "Executable files"
+    "pickExtensionFolder": "Select unpacked extension folder"
   },
   "status": {
-    "checking": "Checking...",
-    "detected": "Detected",
-    "detectedPatched": "Patched Chromium (C++)",
-    "detectedJsFallback": "Bundled Chromium (JS Antidetect)",
-    "notFound": "Not found",
-    "notDefined": "Not specified",
     "chromeMissing": "Chrome binary missing",
     "online": "ONLINE"
   },
@@ -235,8 +225,6 @@
   },
   "settings": {
     "browserCoreNotFound": "Browser core not found. Check installation or update the application.",
-    "chromePathUpdated": "Chrome executable path updated",
-    "chromeRescanned": "Browser engine detected automatically",
     "saved": "Settings saved",
     "cacheCleared": "Cache successfully cleared for {count} profiles.",
     "backupSaved": "Backup saved to file: {path}",
@@ -264,11 +252,7 @@
     "sizeInfo": "0 MB / 0 MB",
     "speedInfo": "0 MB/s",
     "langTitle": "Interface language",
-    "langLabel": "Application interface language:",
-    "chromeEngineTitle": "Browser engine (Chromium)",
-    "chromePathLabel": "Executable path:",
-    "selectChromeBtn": "Select Chrome path...",
-    "rescanChromeBtn": "Auto-detect"
+    "langLabel": "Application interface language:"
   },
   "bulk": {
     "startError": "Bulk start error",
@@ -553,7 +537,7 @@
   },
   "err": {
     "profileNotFound": "Profile not found",
-    "chromeNotFound": "Browser executable ({binName}) not found.\nSpecify the path to Chrome in Settings or install Google Chrome.",
+    "chromeNotFound": "Browser executable ({binName}) not found.\nReinstall the application or install Google Chrome.",
     "extInstall": "Extension installation error",
     "extInstallerUnknown": "Unknown extension installer response",
     "manifestNotFound": "Selected folder does not contain manifest.json",

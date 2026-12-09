@@ -39,19 +39,9 @@
     "addTagTitle": "Добавить тег к профилю",
     "tagNameLabel": "Название тега (до {max} символов):",
     "tagPlaceholder": "Например: Crypto, KYC, Warmup...",
-    "pickExtensionFolder": "Выберите распакованную папку расширения",
-    "selectChromeTitle": "Выберите исполняемый файл Chrome / Chromium",
-    "filterExe": "Исполняемые файлы (*.exe)",
-    "filterAll": "Все файлы",
-    "filterExecutables": "Исполняемые файлы"
+    "pickExtensionFolder": "Выберите распакованную папку расширения"
   },
   "status": {
-    "checking": "Проверка...",
-    "detected": "Обнаружен",
-    "detectedPatched": "Пропатченный Chromium (C++)",
-    "detectedJsFallback": "Встроенный Chromium (JS-антидетект)",
-    "notFound": "Не найден",
-    "notDefined": "Не определен",
     "chromeMissing": "Ядро Chrome не найдено",
     "online": "В СЕТИ"
   },
@@ -235,8 +225,6 @@
   },
   "settings": {
     "browserCoreNotFound": "Ядро браузера не найдено. Проверьте установку или обновите программу.",
-    "chromePathUpdated": "Путь к исполняемому файлу Chrome обновлен",
-    "chromeRescanned": "Ядро браузера определено автоматически",
     "saved": "Настройки сохранены",
     "cacheCleared": "Кэш успешно очищен для {count} профилей.",
     "backupSaved": "Резервная копия сохранена в файл: {path}",
@@ -264,11 +252,7 @@
     "sizeInfo": "0 МБ / 0 МБ",
     "speedInfo": "0 МБ/с",
     "langTitle": "Язык интерфейса",
-    "langLabel": "Язык интерфейса приложения:",
-    "chromeEngineTitle": "Ядро браузера (Chromium)",
-    "chromePathLabel": "Путь к исполняемому файлу:",
-    "selectChromeBtn": "Указать путь к Chrome...",
-    "rescanChromeBtn": "Найти автоматически"
+    "langLabel": "Язык интерфейса приложения:"
   },
   "bulk": {
     "startError": "Ошибка массового запуска",
@@ -553,7 +537,7 @@
   },
   "err": {
     "profileNotFound": "Профиль не найден",
-    "chromeNotFound": "Исполняемый файл браузера ({binName}) не найден.\nУкажите путь к Chrome в разделе «Настройки» или установите Google Chrome.",
+    "chromeNotFound": "Исполняемый файл браузера ({binName}) не найден.\nПереустановите приложение или установите Google Chrome.",
     "extInstall": "Ошибка установки расширения",
     "extInstallerUnknown": "Неизвестный ответ установщика расширений",
     "manifestNotFound": "Выбранная папка не содержит manifest.json",

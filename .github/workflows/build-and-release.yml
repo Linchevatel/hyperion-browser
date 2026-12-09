@@ -99,10 +99,11 @@ jobs:
           cd "$CHROMIUM_SRC"
           # Reset any existing modifications before applying
           git checkout -- . 2>/dev/null || true
-          # Patches apply sequentially: core first, then WebGL presets layer
+          # Patches apply sequentially: core first, then WebGL presets, then Stage 2 antidetect
           for PATCH_FILE in \
             "${GITHUB_WORKSPACE}/patches/hyperion_core_fingerprint.patch" \
-            "${GITHUB_WORKSPACE}/patches/hyperion_webgl_presets.patch"; do
+            "${GITHUB_WORKSPACE}/patches/hyperion_webgl_presets.patch" \
+            "${GITHUB_WORKSPACE}/patches/hyperion_stage2_antidetect.patch"; do
             [ -f "$PATCH_FILE" ] || continue
             if ! git apply --check "$PATCH_FILE" 2>/dev/null; then
               echo "::error::$(basename $PATCH_FILE) does not apply cleanly to Chromium ${{ steps.chromium_ver.outputs.src }}"

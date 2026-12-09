@@ -373,8 +373,6 @@ async function checkSystemStatus() {
     const status = await window.hyperion.getSystemStatus();
     const dot = document.getElementById('sys-status-dot');
     const label = document.getElementById('sys-engine-name');
-    const badge = document.getElementById('settings-chrome-status-badge');
-    const pathEl = document.getElementById('settings-engine-path');
 
     if (status && status.binaryExists) {
       if (dot) {
@@ -382,34 +380,13 @@ async function checkSystemStatus() {
         dot.style.backgroundColor = '';
       }
       if (label) label.textContent = 'Hyperion v' + (status.version || '1.0.4');
-      if (badge) {
-        badge.className = status.enginePatched ? 'badge badge-success' : 'badge badge-warning';
-        badge.textContent = status.enginePatched ? t('status.detectedPatched') : t('status.detectedJsFallback');
-        if (status.enginePatched) {
-          badge.style.backgroundColor = 'rgba(16, 185, 129, 0.15)';
-          badge.style.color = '#34d399';
-          badge.style.borderColor = 'rgba(16, 185, 129, 0.3)';
-        } else {
-          badge.style.backgroundColor = 'rgba(245, 158, 11, 0.15)';
-          badge.style.color = '#fbbf24';
-          badge.style.borderColor = 'rgba(245, 158, 11, 0.3)';
-        }
-      }
     } else {
       if (dot) {
         dot.className = 'status-dot';
         dot.style.backgroundColor = 'var(--accent-rose)';
       }
       if (label) label.textContent = t('status.chromeMissing');
-      if (badge) {
-        badge.className = 'badge badge-danger';
-        badge.textContent = t('status.notFound');
-        badge.style.backgroundColor = 'rgba(244, 63, 94, 0.15)';
-        badge.style.color = '#f43f5e';
-        badge.style.borderColor = 'rgba(244, 63, 94, 0.3)';
-      }
     }
-    if (pathEl) pathEl.textContent = (status && status.binary) ? status.binary : t('status.notDefined');
   } catch (e) {
     console.error('Status error:', e);
   }
@@ -1710,6 +1687,7 @@ function syncFingerprintFromDropdowns() {
   const selectedGpuText = selFpGpu.value;
   const ram = parseInt(selFpRam.value, 10) || 16;
 
+  const prevOs = CURRENT_FP.os || 'windows';
   CURRENT_FP.os = os;
   CURRENT_FP.hardware = {
     ...(CURRENT_FP.hardware || {}),
@@ -1762,6 +1740,15 @@ function syncFingerprintFromDropdowns() {
       renderer: selectedGpuText,
       preset: prevWebgl.unmasked_renderer === selectedGpuText ? (prevWebgl.preset ?? fallbackPreset) : fallbackPreset
     };
+  }
+
+  if (prevWebgl.unmasked_renderer !== CURRENT_FP.webgl.unmasked_renderer ||
+      prevWebgl.unmasked_vendor !== CURRENT_FP.webgl.unmasked_vendor ||
+      prevOs !== os) {
+    delete CURRENT_FP.webgpu;
+  }
+  if (prevOs !== os) {
+    delete CURRENT_FP.fonts;
   }
 
   if (os === 'macos' && CURRENT_FP.client_hints) {
@@ -2530,36 +2517,6 @@ function initEventListeners() {
       showToast(t('settings.saved'), 'success');
     } catch (e) {
       showToast(`${t('toast.saveError')}: ${e.message}`, 'error');
-    }
-  });
-
-  document.getElementById('btn-select-chrome-bin')?.addEventListener('click', async () => {
-    try {
-      const res = await window.hyperion.selectChromeBinary();
-      if (res) {
-        await checkSystemStatus();
-        if (res.exists) {
-          showToast(t('settings.chromePathUpdated'), 'success');
-        } else {
-          showToast(t('settings.browserCoreNotFound'), 'warning');
-        }
-      }
-    } catch (e) {
-      showToast(`${t('toast.error')}: ${e.message}`, 'error');
-    }
-  });
-
-  document.getElementById('btn-rescan-chrome-bin')?.addEventListener('click', async () => {
-    try {
-      const res = await window.hyperion.rescanChromeBinary();
-      await checkSystemStatus();
-      if (res && res.exists) {
-        showToast(t('settings.chromeRescanned'), 'success');
-      } else {
-        showToast(t('settings.browserCoreNotFound'), 'warning');
-      }
-    } catch (e) {
-      showToast(`${t('toast.error')}: ${e.message}`, 'error');
     }
   });
 

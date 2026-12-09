@@ -1399,24 +1399,6 @@ textarea {
   padding-bottom: 10px;
 }
 
-.settings-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-size: 13px;
-  color: var(--text-muted);
-}
-
-.mono-badge {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  background-color: var(--bg-card);
-  border: 1px solid var(--border-color);
-  padding: 8px 12px;
-  border-radius: var(--radius-md);
-  color: #fca5a5;
-}
-
 .settings-actions-row {
   display: flex;
   gap: 12px;
