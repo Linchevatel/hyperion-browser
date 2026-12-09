@@ -40,6 +40,19 @@ function buildDeviceTemplates(os = 'windows', profileId = '') {
     ];
   }
 
+  if (targetOs === 'linux') {
+    const audioInG = h('_lin_mic_grp');
+    const audioOutG = h('_lin_spk_grp');
+    const videoG = h('_lin_cam_grp');
+    return [
+      { deviceId: 'default', kind: 'audioinput', label: 'Default - Built-in Audio Analog Stereo', groupId: audioInG },
+      { deviceId: h('_mic_1'), kind: 'audioinput', label: 'Built-in Audio Analog Stereo', groupId: audioInG },
+      { deviceId: 'default', kind: 'audiooutput', label: 'Default - Built-in Audio Analog Stereo', groupId: audioOutG },
+      { deviceId: h('_spk_1'), kind: 'audiooutput', label: 'Built-in Audio Analog Stereo', groupId: audioOutG },
+      { deviceId: h('_cam_1'), kind: 'videoinput', label: 'Integrated Webcam', groupId: videoG }
+    ];
+  }
+
   const audioInG = h('_win_mic_grp');
   const audioOutG = h('_win_spk_grp');
   const videoG = h('_win_cam_grp');
@@ -81,10 +94,30 @@ function buildProfileHelperFiles({
   timezone = null,
   forceJsTimezone = false,
   nativeTimezone = false,
+  nativeMediaDevices = false,
+  nativeSpeechVoices = false,
   enginePatched = true,
   fp = null,
   webglPresetData = null
 } = {}) {
+  const targetOs = String(os || 'windows').toLowerCase();
+  const hostOs = normalizeHostOs(hostPlatform);
+  const allowRealMediaDevices = hostOs === targetOs;
+  const devTemplates = buildDeviceTemplates(targetOs, profileId);
+
+  const parsedVoices = (speechVoices || []).map(v => {
+    const parts = String(v).split(':');
+    return { name: parts[0] || '', lang: parts[1] || 'en-US', local: parts[2] !== 'remote' };
+  }).filter(v => v.name);
+
+  const effectiveTz = (timezone && timezone !== 'auto') ? String(timezone) : null;
+  const enableJsTimezone = Boolean(effectiveTz) && (forceJsTimezone === true || (!nativeTimezone && hostPlatform === 'win32'));
+  const needJsFpFallback = enginePatched === false && fp && typeof fp === 'object';
+  const hookMediaDevices = !nativeMediaDevices;
+  const hookSpeechVoices = !nativeSpeechVoices && parsedVoices.length > 0;
+  const hookWebrtcDisabled = webrtcMode === 'disabled';
+  const needAnyJsHook = hookMediaDevices || hookSpeechVoices || hookWebrtcDisabled || enableJsTimezone || needJsFpFallback;
+
   const manifest = {
     name: 'Hyperion Profile Helper',
     version: '1.1.0',
@@ -95,8 +128,10 @@ function buildProfileHelperFiles({
     ],
     host_permissions: [
       '<all_urls>'
-    ],
-    content_scripts: [
+    ]
+  };
+  if (needAnyJsHook) {
+    manifest.content_scripts = [
       {
         matches: ['<all_urls>'],
         js: ['content.js'],
@@ -106,8 +141,8 @@ function buildProfileHelperFiles({
         match_origin_as_fallback: true,
         world: 'MAIN'
       }
-    ]
-  };
+    ];
+  }
 
   let backgroundJs = '// Hyperion Profile Helper\n';
   const hasProxyUser = user != null && String(user) !== '';
@@ -153,20 +188,6 @@ chrome.webRequest.onAuthRequired.addListener(
 );
 `;
   }
-
-  const targetOs = String(os || 'windows').toLowerCase();
-  const hostOs = normalizeHostOs(hostPlatform);
-  const allowRealMediaDevices = hostOs === targetOs;
-  const devTemplates = buildDeviceTemplates(targetOs, profileId);
-
-  const parsedVoices = (speechVoices || []).map(v => {
-    const parts = String(v).split(':');
-    return { name: parts[0] || '', lang: parts[1] || 'en-US', local: parts[2] !== 'remote' };
-  }).filter(v => v.name);
-
-  const effectiveTz = (timezone && timezone !== 'auto') ? String(timezone) : null;
-  const enableJsTimezone = Boolean(effectiveTz) && (forceJsTimezone === true || (!nativeTimezone && hostPlatform === 'win32'));
-  const needJsFpFallback = enginePatched === false && fp && typeof fp === 'object';
   const fallbackFpPayload = needJsFpFallback ? {
     platform: fp.platform || 'Win32',
     concurrency: fp.hardware?.concurrency || 8,
@@ -188,7 +209,9 @@ chrome.webRequest.onAuthRequired.addListener(
     audioSeed: fp.audio_seed || 0.0003
   } : null;
 
-  const contentJs = `(function() {
+  const contentJs = !needAnyJsHook
+    ? '// Hyperion Profile Helper: native C++ Stage 3 spoofing active (no JS hooks needed)\n'
+    : `(function() {
   const __nativeNames = typeof WeakMap === 'function' ? new WeakMap() : null;
   if (__nativeNames && typeof Function !== 'undefined' && typeof Function.prototype.toString === 'function') {
     const __origFnToString = Function.prototype.toString;
@@ -219,7 +242,7 @@ chrome.webRequest.onAuthRequired.addListener(
   };
 
   // ── MediaDevices spoofing (blocks host audio/video hardware leaks across OSes) ──
-  try {
+  if (${JSON.stringify(hookMediaDevices)}) try {
     if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
       const fakeDevs = ${JSON.stringify(devTemplates)};
       const allowRealMedia = ${JSON.stringify(allowRealMediaDevices)};
@@ -255,7 +278,7 @@ chrome.webRequest.onAuthRequired.addListener(
   } catch (e) {}
 
   // ── Speech voices spoofing (OS-realistic voice list from hardware kit) ──
-  try {
+  if (${JSON.stringify(hookSpeechVoices)}) try {
     const voiceDefs = ${JSON.stringify(parsedVoices)};
     if (voiceDefs.length > 0 && 'speechSynthesis' in window && typeof SpeechSynthesisVoice !== 'undefined') {
       const synth = window.speechSynthesis;
@@ -276,7 +299,7 @@ chrome.webRequest.onAuthRequired.addListener(
   } catch (e) {}
 
   // ── WebRTC disable enforcement when profile selects webrtc_mode === 'disabled' ──
-  if (${JSON.stringify(webrtcMode === 'disabled')}) {
+  if (${JSON.stringify(hookWebrtcDisabled)}) {
     try {
       const blockedRtc = maskNative(function RTCPeerConnection() {
         throw new DOMException('WebRTC is disabled by browser policy', 'NotSupportedError');

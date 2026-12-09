@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { execFile, execFileSync } = require('child_process');
 const { promisify } = require('util');
 const {
@@ -8,11 +9,13 @@ const {
   deriveWebGpuProfile,
   getFontsForOs
 } = require('../../fingerprint');
+const { buildDeviceTemplates } = require('./profile-helper');
 
 const execFileAsync = promisify(execFile);
 const STALE_LOCK_FILES = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
 const ENGINE_PATCH_CACHE = new Map();
 const ENGINE_TZ_CACHE = new Map();
+const ENGINE_STAGE3_CACHE = new Map();
 const ENGINE_VERSION_CACHE = new Map();
 
 function escapeXml(str) {
@@ -120,6 +123,58 @@ function setupProfileFontConfig(profileDir, appFontsDir, osName, spawnEnv) {
   return fontsConfPath;
 }
 
+function buildAcceptLanguageList(locale) {
+  const raw = String(locale || 'en-US').trim().replace(/_/g, '-');
+  const parts = [];
+  const add = (tag) => {
+    if (tag && !parts.includes(tag)) parts.push(tag);
+  };
+  add(raw);
+  const base = raw.split('-')[0].toLowerCase();
+  if (base) add(base);
+  if (base !== 'en') {
+    add('en-US');
+    add('en');
+  }
+  return parts.join(',');
+}
+
+function buildBatteryFlag(osName, profileId) {
+  const targetOs = String(osName || 'windows').toLowerCase();
+  if (targetOs === 'android' || targetOs === 'ios' || targetOs === 'macos') {
+    const hash = crypto.createHash('sha256').update(String(profileId || 'default') + '_bat').digest();
+    const pct = 80 + (hash[0] % 21); // 0.80 .. 1.00
+    const ct = pct < 100 ? (100 - pct) * 60 : 0;
+    const level = (pct / 100).toFixed(2).replace(/\.00$/, '');
+    return `1,${ct},inf,${level}`;
+  }
+  return '1,0,inf,1';
+}
+
+function encodeMediaDevicesFlag(osName, profileId) {
+  const devs = buildDeviceTemplates(osName, profileId);
+  const compact = devs.map(d => ({
+    d: d.deviceId || '',
+    k: d.kind || 'audiooutput',
+    l: d.label || '',
+    g: d.groupId || ''
+  }));
+  return Buffer.from(JSON.stringify(compact), 'utf8').toString('base64url');
+}
+
+function encodeSpeechVoicesFlag(speechVoices) {
+  if (!Array.isArray(speechVoices)) return null;
+  const compact = speechVoices.map(v => {
+    const parts = String(v).split(':');
+    const name = parts[0] || '';
+    if (!name) return null;
+    const lang = parts[1] || 'en-US';
+    const remote = parts[2] === 'remote';
+    return remote ? { n: name, l: lang, r: 1 } : { n: name, l: lang };
+  }).filter(Boolean);
+  return Buffer.from(JSON.stringify(compact), 'utf8').toString('base64url');
+}
+
 function buildChromeArgs({
   profile,
   profileDir,
@@ -140,6 +195,8 @@ function buildChromeArgs({
 }) {
   const osName = (profile && profile.os) || 'windows';
   const isMobile = osName === 'android' || osName === 'ios' || fp.client_hints?.mobile === true;
+  const profileSeedId = fp.profile_id || (profile && profile.id) || '';
+  const locale = String(fp.locale || 'en-US').trim() || 'en-US';
 
   const args = [
     `--user-data-dir=${profileDir}`,
@@ -177,11 +234,11 @@ function buildChromeArgs({
     }
   }
 
-  // Stage 2 native C++ switches (ClientRects, Timezone, WebGPU, WebRTC IP, Geolocation, Windows Fonts)
+  // Stage 2 + Stage 3 native C++ switches
   if (enginePatched !== false) {
     const rectsSeed = fp.rects_noise === false
       ? 0.0
-      : (fp.rects_seed !== undefined ? fp.rects_seed : deriveRectsSeed(fp.profile_id || (profile && profile.id) || ''));
+      : (fp.rects_seed !== undefined ? fp.rects_seed : deriveRectsSeed(profileSeedId));
     args.push(`--fingerprint-rects-seed=${rectsSeed}`);
 
     const rawTz = timezone || fp.timezone;
@@ -214,15 +271,29 @@ function buildChromeArgs({
       args.push(`--fingerprint-geo=${coords.lat},${coords.lon},${acc}`);
     }
 
-    if (hostPlatform === 'win32') {
+    const needFontFilter = hostPlatform === 'win32' || (hostPlatform === 'linux' && osName !== 'linux');
+    if (needFontFilter) {
       const fontList = (Array.isArray(fp.fonts) && fp.fonts.length > 0) ? fp.fonts : getFontsForOs(osName);
       if (fontList.length > 0) {
         args.push(`--fingerprint-fonts=${fontList.join(',')}`);
       }
-      if (fontsDir && fs.existsSync(fontsDir)) {
+      if (hostPlatform === 'win32' && fontsDir && fs.existsSync(fontsDir)) {
         args.push(`--fingerprint-fonts-dir=${fontsDir}`);
       }
     }
+
+    // Stage 3 native C++ switches (Locale, Accept-Language, MediaDevices, SpeechVoices, Battery)
+    args.push(`--fingerprint-locale=${locale}`);
+    args.push(`--fingerprint-accept-language=${buildAcceptLanguageList(locale)}`);
+    const mediaB64 = encodeMediaDevicesFlag(osName, profileSeedId);
+    if (mediaB64) {
+      args.push(`--fingerprint-media-devices=${mediaB64}`);
+    }
+    const voicesB64 = encodeSpeechVoicesFlag(Array.isArray(fp.speech_voices) ? fp.speech_voices : []);
+    if (voicesB64) {
+      args.push(`--fingerprint-speech-voices=${voicesB64}`);
+    }
+    args.push(`--fingerprint-battery=${buildBatteryFlag(osName, profileSeedId)}`);
   }
 
   // Full WebGL preset (parameters / extensions / precision) read by C++ patch.
@@ -272,7 +343,6 @@ function buildChromeArgs({
   args.push('--no-report-upload');
 
   // Locale
-  const locale = fp.locale || 'en-US';
   args.push(`--lang=${locale}`);
 
   // WebRTC leak prevention
@@ -502,6 +572,7 @@ async function gracefulTerminateProcess(proc, {
 
 const PATCH_MARKER_BUF = Buffer.from('fingerprint-platform', 'ascii');
 const TIMEZONE_MARKER_BUF = Buffer.from('fingerprint-timezone', 'ascii');
+const STAGE3_MARKER_BUF = Buffer.from('fingerprint-media-devices', 'ascii');
 
 function fileContainsAsciiMarker(filePath, markerBuf = PATCH_MARKER_BUF) {
   let fd;
@@ -663,6 +734,53 @@ function detectNativeTimezoneSupport(chromePath, options = {}) {
 
   if (!options.noCache && cacheKey) {
     ENGINE_TZ_CACHE.set(cacheKey, supported);
+  }
+  return supported;
+}
+
+function detectStage3Support(chromePath, options = {}) {
+  if (!chromePath || !fs.existsSync(chromePath)) return false;
+  try {
+    const metaPath = path.join(path.dirname(chromePath), 'hyperion-engine.json');
+    if (fs.existsSync(metaPath)) {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      if (meta && typeof meta.stage3 === 'boolean') {
+        return meta.stage3;
+      }
+      if (meta && meta.patched === false) {
+        return false;
+      }
+    }
+  } catch (e) {}
+
+  const candidates = getBinaryScanCandidates(chromePath);
+  const statSigParts = [];
+  for (const cand of candidates) {
+    try {
+      const st = fs.statSync(cand);
+      if (st.isFile()) {
+        statSigParts.push(`${cand}:${st.mtimeMs}:${st.size}`);
+      }
+    } catch (e) {}
+  }
+  const cacheKey = statSigParts.join('|');
+  if (!options.noCache && cacheKey && ENGINE_STAGE3_CACHE.has(cacheKey)) {
+    return ENGINE_STAGE3_CACHE.get(cacheKey);
+  }
+
+  let supported = false;
+  for (const cand of candidates) {
+    try {
+      const st = fs.statSync(cand);
+      if (st.isFile() && fileContainsAsciiMarker(cand, STAGE3_MARKER_BUF)) {
+        supported = true;
+        break;
+      }
+    } catch (e) {}
+  }
+
+  if (!options.noCache && cacheKey) {
+    ENGINE_STAGE3_CACHE.set(cacheKey, supported);
   }
   return supported;
 }
@@ -921,6 +1039,11 @@ module.exports = {
   gracefulTerminateProcess,
   detectPatchedChromeBinary,
   detectNativeTimezoneSupport,
+  detectStage3Support,
+  buildAcceptLanguageList,
+  buildBatteryFlag,
+  encodeMediaDevicesFlag,
+  encodeSpeechVoicesFlag,
   detectEngineMajorVersion,
   isVirtualOrSoftwareDisplayAdapter,
   shouldUseSoftwareWebglFallback,

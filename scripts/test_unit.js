@@ -2164,6 +2164,135 @@ test('Stage 2 fingerprint & launcher: rects_seed, webgpu, fonts, geo coords, nat
   }
 });
 
+test('Stage 3: locale/accept-language/media-devices/speech-voices/battery flags, Linux cross-OS font filter & clean native profile-helper', () => {
+  const vm = require('vm');
+  const cl = require(path.join(ROOT, 'src', 'main', 'chrome-launcher.js'));
+  const { buildProfileHelperFiles } = require(path.join(ROOT, 'src', 'main', 'profile-helper.js'));
+
+  assert.strictEqual(cl.buildAcceptLanguageList('en-US'), 'en-US,en');
+  assert.strictEqual(cl.buildAcceptLanguageList('ru-RU'), 'ru-RU,ru,en-US,en');
+  assert.strictEqual(cl.buildBatteryFlag('windows', 'p-win'), '1,0,inf,1');
+  const macBat = cl.buildBatteryFlag('macos', 'p-mac');
+  assert.match(macBat, /^1,\d+,inf,(0\.\d+|1)$/);
+  const [macBatChg, macBatCt, , macBatLvl] = macBat.split(',');
+  assert.strictEqual(macBatChg, '1');
+  if (Number(macBatLvl) < 1) {
+    assert.ok(Number(macBatCt) > 0);
+  } else {
+    assert.strictEqual(Number(macBatCt), 0);
+  }
+
+  const macFp = fpMod.generateFingerprint('macos', 's3-mac-seed', '158', { locale: 'en-US' });
+  const linFp = fpMod.generateFingerprint('linux', 's3-lin-seed', '158', { locale: 'ru-RU' });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hyp-unit-s3-'));
+  try {
+    // 1. Linux host spoofing macOS must emit --fingerprint-fonts (without --fingerprint-fonts-dir) + Stage 3 flags
+    const linHostMacArgs = cl.buildChromeArgs({
+      profile: { id: 's3-mac', os: 'macos' },
+      profileDir: tmpDir,
+      fp: macFp,
+      enginePatched: true,
+      hostPlatform: 'linux'
+    });
+    assert.ok(linHostMacArgs.includes('--fingerprint-locale=en-US'));
+    assert.ok(linHostMacArgs.includes('--fingerprint-accept-language=en-US,en'));
+    assert.ok(linHostMacArgs.some(a => a.startsWith('--fingerprint-fonts=') && a.includes('Helvetica') && !a.includes('Liberation Sans')));
+    assert.ok(!linHostMacArgs.some(a => a.startsWith('--fingerprint-fonts-dir=')));
+
+    const mediaFlag = linHostMacArgs.find(a => a.startsWith('--fingerprint-media-devices='));
+    assert.ok(mediaFlag);
+    const decodedDevs = JSON.parse(Buffer.from(mediaFlag.split('=')[1], 'base64url').toString('utf8'));
+    assert.ok(Array.isArray(decodedDevs) && decodedDevs.some(d => d.l && d.l.includes('MacBook')));
+
+    const voicesFlag = linHostMacArgs.find(a => a.startsWith('--fingerprint-speech-voices='));
+    assert.ok(voicesFlag);
+    const decodedVoices = JSON.parse(Buffer.from(voicesFlag.split('=')[1], 'base64url').toString('utf8'));
+    assert.ok(Array.isArray(decodedVoices) && decodedVoices.length > 0 && typeof decodedVoices[0].n === 'string');
+
+    assert.ok(linHostMacArgs.some(a => /^--fingerprint-battery=1,\d+,inf,/.test(a)));
+
+    // 2. Linux host spoofing Linux keeps Linux fonts unfiltered unless win32, uses Linux MediaDevices (no Realtek/communications), and emits ru-RU accept-language
+    const linHostLinArgs = cl.buildChromeArgs({
+      profile: { id: 's3-lin', os: 'linux' },
+      profileDir: tmpDir,
+      fp: linFp,
+      enginePatched: true,
+      hostPlatform: 'linux'
+    });
+    assert.ok(linHostLinArgs.includes('--fingerprint-locale=ru-RU'));
+    assert.ok(linHostLinArgs.includes('--fingerprint-accept-language=ru-RU,ru,en-US,en'));
+    assert.ok(!linHostLinArgs.some(a => a.startsWith('--fingerprint-fonts=')));
+    const linMediaFlag = linHostLinArgs.find(a => a.startsWith('--fingerprint-media-devices='));
+    assert.ok(linMediaFlag);
+    const decodedLinDevs = JSON.parse(Buffer.from(linMediaFlag.split('=')[1], 'base64url').toString('utf8'));
+    assert.ok(decodedLinDevs.some(d => d.l && d.l.includes('Built-in Audio Analog Stereo')));
+    assert.ok(decodedLinDevs.some(d => d.l && d.l.includes('Integrated Webcam')));
+    assert.strictEqual(decodedLinDevs.some(d => d.d === 'communications' || (d.l && d.l.includes('Realtek'))), false);
+
+    const linVoicesFlag = linHostLinArgs.find(a => a.startsWith('--fingerprint-speech-voices='));
+    assert.ok(linVoicesFlag);
+    const decodedLinVoices = JSON.parse(Buffer.from(linVoicesFlag.split('=')[1], 'base64url').toString('utf8'));
+    assert.ok(Array.isArray(decodedLinVoices));
+    assert.strictEqual(decodedLinVoices.length, (linFp.speech_voices || []).length);
+    if (decodedLinVoices.length > 0) {
+      assert.strictEqual(decodedLinVoices[0].r, 1);
+    }
+
+    const emptyVoicesArgs = cl.buildChromeArgs({
+      profile: { id: 's3-empty-v', os: 'linux' },
+      profileDir: tmpDir,
+      fp: { ...linFp, speech_voices: [] },
+      enginePatched: true,
+      hostPlatform: 'linux'
+    });
+    const emptyVoicesFlag = emptyVoicesArgs.find(a => a.startsWith('--fingerprint-speech-voices='));
+    assert.ok(emptyVoicesFlag);
+    assert.deepStrictEqual(JSON.parse(Buffer.from(emptyVoicesFlag.split('=')[1], 'base64url').toString('utf8')), []);
+
+    // 3. detectStage3Support checks fingerprint-media-devices marker
+    const s3Bin = path.join(tmpDir, 'chrome-s3');
+    fs.writeFileSync(s3Bin, 'ELF...--fingerprint-platform...--fingerprint-timezone...--fingerprint-media-devices...END');
+    assert.strictEqual(cl.detectStage3Support(s3Bin, { noCache: true }), true);
+    const s2Bin = path.join(tmpDir, 'chrome-s2');
+    fs.writeFileSync(s2Bin, 'ELF...--fingerprint-platform...--fingerprint-timezone...END');
+    assert.strictEqual(cl.detectStage3Support(s2Bin, { noCache: true }), false);
+
+    // 4. profile-helper with Stage 3 native flags leaves Function.prototype.toString / MediaDevices / SpeechSynthesis completely untouched and omits content_scripts
+    const s3Helper = buildProfileHelperFiles({
+      os: 'macos',
+      profileId: 's3-mac',
+      speechVoices: macFp.speech_voices,
+      webrtcMode: 'proxy_only',
+      hostPlatform: 'win32',
+      timezone: 'America/New_York',
+      nativeTimezone: true,
+      nativeMediaDevices: true,
+      nativeSpeechVoices: true,
+      enginePatched: true,
+      fp: macFp
+    });
+    assert.strictEqual(s3Helper.manifest.content_scripts, undefined);
+    assert.strictEqual(s3Helper.contentJs.includes('Function.prototype'), false);
+    const s3Sandbox = {
+      navigator: { mediaDevices: { enumerateDevices: async () => [] } },
+      speechSynthesis: { getVoices: () => [] },
+      window: null
+    };
+    s3Sandbox.window = s3Sandbox;
+    vm.createContext(s3Sandbox);
+    const origToStr = vm.runInContext('Function.prototype.toString', s3Sandbox);
+    const origEnum = s3Sandbox.navigator.mediaDevices.enumerateDevices;
+    const origVoices = s3Sandbox.speechSynthesis.getVoices;
+    vm.runInContext(s3Helper.contentJs, s3Sandbox);
+    assert.strictEqual(vm.runInContext('Function.prototype.toString', s3Sandbox), origToStr);
+    assert.strictEqual(s3Sandbox.navigator.mediaDevices.enumerateDevices, origEnum);
+    assert.strictEqual(s3Sandbox.speechSynthesis.getVoices, origVoices);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 // =========================================================================
 // RUNNER
 // =========================================================================

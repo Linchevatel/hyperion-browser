@@ -31,6 +31,7 @@ const {
   gracefulTerminateProcess,
   detectPatchedChromeBinary,
   detectNativeTimezoneSupport,
+  detectStage3Support,
   detectEngineMajorVersion,
   shouldUseSoftwareWebglFallback,
   ensureWindowsSandboxPermissions
@@ -683,6 +684,7 @@ async function prepareProfileLaunchContext(p, {
 
   const targetChromeBin = chromePath || getChromeBinary().path;
   const nativeTimezone = enginePatched ? isNativeTimezoneBinary(targetChromeBin) : false;
+  const stage3Native = enginePatched ? detectStage3Support(targetChromeBin) : false;
 
   const webglPresetsDir = path.join(__dirname, 'data', 'webgl_presets');
   let webglPresetData = null;
@@ -695,7 +697,7 @@ async function prepareProfileLaunchContext(p, {
     } catch (e) {}
   }
 
-  // Always attach helper extension (media devices + timezone + JS fallback spoofing + WebRTC + proxy auth).
+  // Always attach helper extension (proxy auth + conditional JS fallback hooks when binary is Stage 1/2/unpatched).
   // When local bridge handles proxy auth, do not expose proxy credentials via webRequest.
   const helperProxyUser = (!bridgeServer && p.proxy && p.proxy.enabled && p.proxy.user != null && String(p.proxy.user) !== '')
     ? String(p.proxy.user)
@@ -715,6 +717,8 @@ async function prepareProfileLaunchContext(p, {
       hostPlatform: process.platform,
       timezone: effectiveTz,
       nativeTimezone,
+      nativeMediaDevices: stage3Native,
+      nativeSpeechVoices: stage3Native,
       enginePatched,
       fp,
       webglPresetData

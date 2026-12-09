@@ -1,0 +1,978 @@
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index 33a3b38..bcbd213 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -1722,6 +1722,17 @@ void ChromeMainDelegate::PreSandboxStartup() {
+ #endif  // BUILDFLAG(IS_MAC) && BUILDFLAG(ENABLE_WEBUI_GENERATE_CODE_CACHE)
+ #endif  // BUILDFLAG(IS_ANDROID)
+     CHECK(!loaded_locale.empty()) << "Locale could not be found for " << locale;
++    if (command_line.HasSwitch("fingerprint-locale")) {
++      const std::string fp_locale =
++          command_line.GetSwitchValueASCII("fingerprint-locale");
++      if (!fp_locale.empty()) {
++        if (std::optional<base::i18n::LanguageTag> lang_tag =
++                base::i18n::GetLanguageTagFromString(fp_locale)) {
++          base::i18n::SetDefaultIcuLocale(
++              base::i18n::DefaultIcuLocaleSetterKey(), *lang_tag);
++        }
++      }
++    }
+   }
+ 
+ #if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC)
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+index ec1e9b7..1aa8920 100644
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -711,6 +711,17 @@ void ProfileNetworkContextService::OnThirdPartyCookieBlockingChanged(
+ }
+ 
+ std::string ProfileNetworkContextService::ComputeAcceptLanguage() const {
++  if (auto* cmd = base::CommandLine::ForCurrentProcess()) {
++    std::string accept_lang;
++    if (cmd->HasSwitch("fingerprint-accept-language")) {
++      accept_lang = cmd->GetSwitchValueASCII("fingerprint-accept-language");
++    } else if (cmd->HasSwitch("fingerprint-locale")) {
++      accept_lang = cmd->GetSwitchValueASCII("fingerprint-locale");
++    }
++    if (!accept_lang.empty()) {
++      return ComputeAcceptLanguageFromPref(accept_lang);
++    }
++  }
+   return ComputeAcceptLanguageFromPref(
+       content::ReduceAcceptLanguageUtils::GetLanguagesWithMaxCount(
+           profile_->IsOffTheRecord() ? language::GetIncognitoLanguageList(
+diff --git a/chrome/browser/renderer_preferences_util.cc b/chrome/browser/renderer_preferences_util.cc
+index 1186e59..9bc2a7e 100644
+--- a/chrome/browser/renderer_preferences_util.cc
++++ b/chrome/browser/renderer_preferences_util.cc
+@@ -9,6 +9,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/command_line.h"
+ #include "base/logging.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+@@ -30,6 +31,7 @@
+ #include "components/universal_optout/prefs.h"
+ #include "content/public/browser/renderer_preferences_util.h"
+ #include "media/media_buildflags.h"
++#include "net/http/http_util.h"
+ #include "third_party/blink/public/common/peerconnection/webrtc_ip_handling_policy.h"
+ #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+ #include "third_party/blink/public/mojom/peerconnection/webrtc_ip_handling_policy.mojom.h"
+@@ -102,6 +104,18 @@ std::vector<std::string> GetLocalIpsAllowedUrls(
+ 
+ std::string GetLanguageListForProfile(Profile* profile,
+                                       const std::string& language_list) {
++  if (auto* cmd = base::CommandLine::ForCurrentProcess()) {
++    std::string fp_lang;
++    if (cmd->HasSwitch("fingerprint-accept-language")) {
++      fp_lang = cmd->GetSwitchValueASCII("fingerprint-accept-language");
++    } else if (cmd->HasSwitch("fingerprint-locale")) {
++      fp_lang = cmd->GetSwitchValueASCII("fingerprint-locale");
++    }
++    if (!fp_lang.empty()) {
++      return content::ReduceAcceptLanguageUtils::GetLanguagesWithMaxCount(
++          net::HttpUtil::ExpandLanguageList(fp_lang));
++    }
++  }
+   return content::ReduceAcceptLanguageUtils::GetLanguagesWithMaxCount(
+       profile->IsOffTheRecord()
+           ? language::GetIncognitoLanguageList(language_list)
+diff --git a/components/services/font_data/font_data_service_impl.cc b/components/services/font_data/font_data_service_impl.cc
+index d43f982..a770542 100644
+--- a/components/services/font_data/font_data_service_impl.cc
++++ b/components/services/font_data/font_data_service_impl.cc
+@@ -122,6 +122,8 @@ namespace {
+ constexpr std::array<const wchar_t*, 8> kHyperionLastResortFontNames = {
+     L"Sans",     L"Arial",   L"MS UI Gothic",    L"Microsoft Sans Serif",
+     L"Segoe UI", L"Calibri", L"Times New Roman", L"Courier New"};
++constexpr std::array<const wchar_t*, 4> kHyperionNonWinLastResortFontNames = {
++    L"Sans", L"Arial", L"Times New Roman", L"Courier New"};
+ 
+ bool HyperionFontSetEntryMatchesAllowlist(
+     IDWriteFontSet* font_set,
+@@ -160,10 +162,17 @@ bool HyperionFontSetEntryMatchesAllowlist(
+ }
+ 
+ bool HyperionFontSetEntryIsLastResort(IDWriteFontSet* font_set,
+-                                      UINT32 font_index) {
++                                      UINT32 font_index,
++                                      bool allow_win_fonts) {
+   std::set<std::string> last_resort;
+-  for (const wchar_t* name : kHyperionLastResortFontNames) {
+-    last_resort.insert(base::ToLowerASCII(base::WideToUTF8(name)));
++  if (allow_win_fonts) {
++    for (const wchar_t* name : kHyperionLastResortFontNames) {
++      last_resort.insert(base::ToLowerASCII(base::WideToUTF8(name)));
++    }
++  } else {
++    for (const wchar_t* name : kHyperionNonWinLastResortFontNames) {
++      last_resort.insert(base::ToLowerASCII(base::WideToUTF8(name)));
++    }
+   }
+   return HyperionFontSetEntryMatchesAllowlist(font_set, font_index,
+                                               last_resort);
+@@ -233,6 +242,8 @@ sk_sp<SkFontMgr> BuildHyperionDWriteFontManager() {
+     return nullptr;
+   }
+ 
++  const bool allow_win_last_resort =
++      !has_fonts_list || allowed_lower.contains("segoe ui");
+   UINT32 added_count = 0;
+   bool has_last_resort = false;
+ 
+@@ -263,7 +274,8 @@ sk_sp<SkFontMgr> BuildHyperionDWriteFontManager() {
+               SUCCEEDED(font_set_builder->AddFontFaceReference(face_ref.Get()))) {
+             added_count++;
+             if (!has_last_resort &&
+-                HyperionFontSetEntryIsLastResort(dir_set.Get(), i)) {
++                HyperionFontSetEntryIsLastResort(dir_set.Get(), i,
++                                                 allow_win_last_resort)) {
+               has_last_resort = true;
+             }
+           }
+@@ -293,12 +305,14 @@ sk_sp<SkFontMgr> BuildHyperionDWriteFontManager() {
+             SUCCEEDED(font_set_builder->AddFontFaceReference(face_ref.Get()))) {
+           added_count++;
+           if (!has_last_resort &&
+-              HyperionFontSetEntryIsLastResort(system_font_set.Get(), i)) {
++              HyperionFontSetEntryIsLastResort(system_font_set.Get(), i,
++                                               allow_win_last_resort)) {
+             has_last_resort = true;
+           }
+         }
+       } else if (!has_last_resort && fallback_indices.size() < 4 &&
+-                 HyperionFontSetEntryIsLastResort(system_font_set.Get(), i)) {
++                 HyperionFontSetEntryIsLastResort(system_font_set.Get(), i,
++                                                  allow_win_last_resort)) {
+         fallback_indices.push_back(i);
+       }
+     }
+diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
+index 3f5adb7..1f78b54 100644
+--- a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
++++ b/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
+@@ -65,6 +65,8 @@ enum class DWriteFontProxyIPC {
+ constexpr auto kLastResortFontNames = std::to_array<const wchar_t*>(
+     {L"Sans", L"Arial", L"MS UI Gothic", L"Microsoft Sans Serif", L"Segoe UI",
+      L"Calibri", L"Times New Roman", L"Courier New"});
++constexpr auto kNonWinLastResortFontNames = std::to_array<const wchar_t*>(
++    {L"Sans", L"Arial", L"Times New Roman", L"Courier New"});
+ 
+ struct RequiredFontStyle {
+   const char16_t* family_name;
+@@ -162,10 +164,18 @@ bool FontSetEntryMatchesAllowlist(IDWriteFontSet* font_set,
+   return false;
+ }
+ 
+-bool FontSetEntryIsLastResort(IDWriteFontSet* font_set, UINT32 font_index) {
++bool FontSetEntryIsLastResort(IDWriteFontSet* font_set,
++                              UINT32 font_index,
++                              bool allow_win_fonts) {
+   std::set<std::string> last_resort;
+-  for (const wchar_t* name : kLastResortFontNames) {
+-    last_resort.insert(base::ToLowerASCII(base::WideToUTF8(name)));
++  if (allow_win_fonts) {
++    for (const wchar_t* name : kLastResortFontNames) {
++      last_resort.insert(base::ToLowerASCII(base::WideToUTF8(name)));
++    }
++  } else {
++    for (const wchar_t* name : kNonWinLastResortFontNames) {
++      last_resort.insert(base::ToLowerASCII(base::WideToUTF8(name)));
++    }
+   }
+   return FontSetEntryMatchesAllowlist(font_set, font_index, last_resort);
+ }
+@@ -233,6 +243,8 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
+     return hr;
+   }
+ 
++  const bool allow_win_last_resort =
++      !has_fonts_list || allowed_lower.contains("segoe ui");
+   UINT32 added_count = 0;
+   bool has_last_resort = false;
+ 
+@@ -271,7 +283,7 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
+               face_ref &&
+               SUCCEEDED(font_set_builder->AddFontFaceReference(face_ref.Get()))) {
+             added_count++;
+-            if (!has_last_resort && FontSetEntryIsLastResort(dir_set.Get(), i)) {
++            if (!has_last_resort && FontSetEntryIsLastResort(dir_set.Get(), i, allow_win_last_resort)) {
+               has_last_resort = true;
+             }
+           }
+@@ -304,12 +316,14 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
+             SUCCEEDED(font_set_builder->AddFontFaceReference(face_ref.Get()))) {
+           added_count++;
+           if (!has_last_resort &&
+-              FontSetEntryIsLastResort(system_font_set.Get(), i)) {
++              FontSetEntryIsLastResort(system_font_set.Get(), i,
++                                       allow_win_last_resort)) {
+             has_last_resort = true;
+           }
+         }
+       } else if (!has_last_resort && fallback_indices.size() < 4 &&
+-                 FontSetEntryIsLastResort(system_font_set.Get(), i)) {
++                 FontSetEntryIsLastResort(system_font_set.Get(), i,
++                                          allow_win_last_resort)) {
+         fallback_indices.push_back(i);
+       }
+     }
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index 779bf40..6ac66b9 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -4115,6 +4115,12 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+       "fingerprint-webgpu-description",
+       "fingerprint-webgpu-fallback",
+       "fingerprint-webrtc-ip",
++      "fingerprint-fonts",
++      "fingerprint-locale",
++      "fingerprint-accept-language",
++      "fingerprint-media-devices",
++      "fingerprint-speech-voices",
++      "fingerprint-battery",
+   };
+   renderer_cmd->CopySwitchesFrom(browser_cmd, kHyperionSwitches);
+ 
+diff --git a/content/renderer/renderer_main.cc b/content/renderer/renderer_main.cc
+index 3066ee6..d6e48ab 100644
+--- a/content/renderer/renderer_main.cc
++++ b/content/renderer/renderer_main.cc
+@@ -181,6 +181,20 @@ int RendererMain(MainFunctionParams parameters) {
+   chromeos::system::EnableCoreSchedulingIfAvailable();
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
++#if !BUILDFLAG(IS_ANDROID)
++  if (command_line.HasSwitch("fingerprint-locale")) {
++    const std::string fp_locale =
++        command_line.GetSwitchValueASCII("fingerprint-locale");
++    if (!fp_locale.empty()) {
++      if (std::optional<base::i18n::LanguageTag> lang_tag =
++              base::i18n::GetLanguageTagFromString(fp_locale)) {
++        base::i18n::SetDefaultIcuLocale(
++            base::i18n::DefaultIcuLocaleSetterKey(), *lang_tag);
++      }
++    }
++  }
++#endif
++
+   InitializeSkia();
+ 
+ #if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CHROMEOS)
+diff --git a/third_party/blink/renderer/core/css/media_values.cc b/third_party/blink/renderer/core/css/media_values.cc
+index 8d4c988..52ae2a2 100644
+--- a/third_party/blink/renderer/core/css/media_values.cc
++++ b/third_party/blink/renderer/core/css/media_values.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/core/css/media_values.h"
+ 
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
+ #include "third_party/blink/public/common/css/scripting.h"
+ #include "third_party/blink/renderer/core/css/css_resolution_units.h"
+ #include "third_party/blink/renderer/core/css/css_to_length_conversion_data.h"
+@@ -167,6 +169,15 @@ int MediaValues::CalculateDeviceWidth(LocalFrame* frame) {
+   const display::ScreenInfo& screen_info =
+       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
+   int device_width = screen_info.rect.width();
++  if (auto* cmd = base::CommandLine::ForCurrentProcess()) {
++    int val = 0;
++    if (cmd->HasSwitch("fingerprint-screen-width") &&
++        base::StringToInt(
++            cmd->GetSwitchValueASCII("fingerprint-screen-width"), &val) &&
++        val > 0) {
++      device_width = val;
++    }
++  }
+   if (frame->GetSettings()->GetReportScreenSizeInPhysicalPixelsQuirk()) {
+     device_width = static_cast<int>(
+         lroundf(device_width * screen_info.device_scale_factor));
+@@ -179,6 +190,15 @@ int MediaValues::CalculateDeviceHeight(LocalFrame* frame) {
+   const display::ScreenInfo& screen_info =
+       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
+   int device_height = screen_info.rect.height();
++  if (auto* cmd = base::CommandLine::ForCurrentProcess()) {
++    int val = 0;
++    if (cmd->HasSwitch("fingerprint-screen-height") &&
++        base::StringToInt(
++            cmd->GetSwitchValueASCII("fingerprint-screen-height"), &val) &&
++        val > 0) {
++      device_height = val;
++    }
++  }
+   if (frame->GetSettings()->GetReportScreenSizeInPhysicalPixelsQuirk()) {
+     device_height = static_cast<int>(
+         lroundf(device_height * screen_info.device_scale_factor));
+@@ -213,6 +233,15 @@ int MediaValues::CalculateColorBitsPerComponent(LocalFrame* frame) {
+   if (screen_info.is_monochrome) {
+     return 0;
+   }
++  if (auto* cmd = base::CommandLine::ForCurrentProcess()) {
++    int depth = 0;
++    if (cmd->HasSwitch("fingerprint-color-depth") &&
++        base::StringToInt(
++            cmd->GetSwitchValueASCII("fingerprint-color-depth"), &depth) &&
++        depth >= 3) {
++      return depth / 3;
++    }
++  }
+   return screen_info.depth_per_component;
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/navigator_language.cc b/third_party/blink/renderer/core/frame/navigator_language.cc
+index 4bb64aa..b464880 100644
+--- a/third_party/blink/renderer/core/frame/navigator_language.cc
++++ b/third_party/blink/renderer/core/frame/navigator_language.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/core/frame/navigator_language.h"
+ 
++#include "base/command_line.h"
+ #include "services/network/public/cpp/features.h"
+ #include "third_party/blink/renderer/core/probe/core_probes.h"
+ #include "third_party/blink/renderer/platform/language.h"
+@@ -81,7 +82,19 @@ void NavigatorLanguage::EnsureUpdatedLanguage() {
+   }
+ 
+   if (languages_dirty_) {
+-    languages_ = ParseAndSanitize(GetAcceptLanguages());
++    String accept_languages = GetAcceptLanguages();
++    if (auto* cmd = base::CommandLine::ForCurrentProcess()) {
++      std::string fp_lang;
++      if (cmd->HasSwitch("fingerprint-accept-language")) {
++        fp_lang = cmd->GetSwitchValueASCII("fingerprint-accept-language");
++      } else if (cmd->HasSwitch("fingerprint-locale")) {
++        fp_lang = cmd->GetSwitchValueASCII("fingerprint-locale");
++      }
++      if (!fp_lang.empty()) {
++        accept_languages = String::FromUtf8(fp_lang);
++      }
++    }
++    languages_ = ParseAndSanitize(accept_languages);
+     // Reduce the Accept-Language if the feature flag ReduceAcceptLanguage is
+     // enabled.
+     if (base::FeatureList::IsEnabled(
+diff --git a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+index 490c4dc..896c1e1 100644
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+@@ -540,7 +540,8 @@ bool CanvasAsyncBlobCreator::InitializeEncoder(double quality) {
+   if (cmd && cmd->HasSwitch("fingerprint-canvas-seed") &&
+       base::StringToDouble(cmd->GetSwitchValueASCII("fingerprint-canvas-seed"),
+                            &seed_val) &&
+-      seed_val != 0.0 && src_data_.info().bytesPerPixel() == 4) {
++      seed_val != 0.0 && src_data_.info().bytesPerPixel() == 4 &&
++      src_data_.width() >= 16 && src_data_.height() >= 16) {
+     SkBitmap noised_bitmap;
+     if (noised_bitmap.tryAllocPixels(src_data_.info()) &&
+         src_data_.readPixels(noised_bitmap.pixmap(), 0, 0)) {
+@@ -550,14 +551,26 @@ bool CanvasAsyncBlobCreator::InitializeEncoder(double quality) {
+       int h = pm.height();
+       size_t rBytes = pm.rowBytes();
+       int seed_int = static_cast<int>(std::abs(seed_val) * 1000000.0);
+-      for (int y = 0; y < h; y += 4) {
++      auto px_diff = [](const uint8_t* a, const uint8_t* b) {
++        return a[0] != b[0] || a[1] != b[1] || a[2] != b[2] || a[3] != b[3];
++      };
++      for (int y = 4; y < h - 1; y += 4) {
+         uint8_t* row = pixels + y * rBytes;
+-        for (int x = 0; x < w; x += 4) {
++        uint8_t* row_up = row - rBytes;
++        uint8_t* row_dn = row + rBytes;
++        for (int x = 4; x < w - 1; x += 4) {
+           uint8_t* px = row + x * 4;
+-          if (px[3] > 10) {
+-            int shift = (((x * 31 + y * 17) ^ seed_int) % 3) - 1;
+-            int val = static_cast<int>(px[0]) + shift;
+-            px[0] = static_cast<uint8_t>(std::clamp(val, 0, 255));
++          if (px[3] != 255) {
++            continue;
++          }
++          const uint8_t* l = px - 4;
++          const uint8_t* r = px + 4;
++          const uint8_t* u = row_up + x * 4;
++          const uint8_t* d = row_dn + x * 4;
++          if ((px_diff(px, l) && px_diff(px, r)) ||
++              (px_diff(px, u) && px_diff(px, d))) {
++            uint8_t bit = static_cast<uint8_t>((((x * 31 + y * 17) ^ seed_int) >> 1) & 1);
++            px[1] = static_cast<uint8_t>((px[1] & 0xFEu) | bit);
+           }
+         }
+       }
+diff --git a/third_party/blink/renderer/core/layout/layout_theme_font_provider_win.cc b/third_party/blink/renderer/core/layout/layout_theme_font_provider_win.cc
+index 89c4266..2510f42 100644
+--- a/third_party/blink/renderer/core/layout/layout_theme_font_provider_win.cc
++++ b/third_party/blink/renderer/core/layout/layout_theme_font_provider_win.cc
+@@ -25,6 +25,9 @@
+ 
+ #include "third_party/blink/renderer/core/layout/layout_theme_font_provider.h"
+ 
++#include "base/command_line.h"
++#include "base/strings/string_util.h"
++
+ #include "third_party/blink/renderer/core/css_value_keywords.h"
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
+ #include "third_party/blink/renderer/platform/fonts/font_description.h"
+@@ -42,6 +45,14 @@ static float PointsToPixels(float points) {
+ // static
+ const AtomicString& LayoutThemeFontProvider::SystemFontFamily(
+     CSSValueID system_font_id) {
++  if (auto* cmd = base::CommandLine::ForCurrentProcess();
++      cmd && cmd->HasSwitch("fingerprint-platform")) {
++    std::string plat = cmd->GetSwitchValueASCII("fingerprint-platform");
++    if (!plat.empty() &&
++        !base::StartsWith(plat, "Win", base::CompareCase::INSENSITIVE_ASCII)) {
++      return DefaultGUIFont();
++    }
++  }
+   switch (system_font_id) {
+     case CSSValueID::kSmallCaption:
+       return FontCache::SmallCaptionFontFamily();
+diff --git a/third_party/blink/renderer/modules/battery/battery_manager.cc b/third_party/blink/renderer/modules/battery/battery_manager.cc
+index 51cdc75..e8c5f8d 100644
+--- a/third_party/blink/renderer/modules/battery/battery_manager.cc
++++ b/third_party/blink/renderer/modules/battery/battery_manager.cc
+@@ -4,6 +4,15 @@
+ 
+ #include "third_party/blink/renderer/modules/battery/battery_manager.h"
+ 
++#include <algorithm>
++#include <string>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/time/time.h"
++
+ #include "third_party/blink/public/mojom/frame/lifecycle.mojom-blink.h"
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/core/dom/events/event.h"
+@@ -67,6 +76,40 @@ ScriptPromise<BatteryManager> BatteryManager::StartRequest(
+     battery_property_ = MakeGarbageCollected<BatteryProperty>(
+         ExecutionContext::From(script_state));
+ 
++    auto* cmd = base::CommandLine::ForCurrentProcess();
++    if (cmd && cmd->HasSwitch("fingerprint-battery")) {
++      std::string raw = cmd->GetSwitchValueASCII("fingerprint-battery");
++      std::vector<std::string> parts = base::SplitString(
++          raw, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++      if (parts.size() >= 4) {
++        bool charging = (parts[0] == "1" || parts[0] == "true");
++        base::TimeDelta charging_time = base::TimeDelta::Max();
++        if (parts[1] != "inf" && parts[1] != "Infinity") {
++          double ct = 0.0;
++          if (base::StringToDouble(parts[1], &ct) && ct >= 0.0) {
++            charging_time = base::Seconds(ct);
++          }
++        }
++        base::TimeDelta discharging_time = base::TimeDelta::Max();
++        if (parts[2] != "inf" && parts[2] != "Infinity") {
++          double dt = 0.0;
++          if (base::StringToDouble(parts[2], &dt) && dt >= 0.0) {
++            discharging_time = base::Seconds(dt);
++          }
++        }
++        double level = 1.0;
++        if (base::StringToDouble(parts[3], &level)) {
++          level = std::clamp(level, 0.0, 1.0);
++        } else {
++          level = 1.0;
++        }
++        battery_status_ =
++            BatteryStatus(charging, charging_time, discharging_time, level);
++        battery_property_->Resolve(this);
++        return battery_property_->Promise(script_state->World());
++      }
++    }
++
+     // If the context is in a stopped state already, do not start updating.
+     if (!GetExecutionContext() || GetExecutionContext()->IsContextDestroyed()) {
+       battery_property_->Resolve(this);
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+index f60d2b2..2983f33 100644
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -949,15 +949,33 @@ ImageData* BaseRenderingContext2D::getImageDataInternal(
+           int w = image_data_pixmap.width();
+           int h = image_data_pixmap.height();
+           size_t rBytes = image_data_pixmap.rowBytes();
+-          if (image_data_pixmap.info().bytesPerPixel() == 4) {
+-            for (int y = 0; y < h; y += 4) {
++          auto px_diff = [](const uint8_t* a, const uint8_t* b) {
++            return a[0] != b[0] || a[1] != b[1] || a[2] != b[2] || a[3] != b[3];
++          };
++          if (snapshot_rect.width() >= 16 && snapshot_rect.height() >= 16 &&
++              w >= 16 && h >= 16 &&
++              image_data_pixmap.info().bytesPerPixel() == 4) {
++            for (int y = 1; y < h - 1; ++y) {
++              if (((y + sy) & 3) != 0)
++                continue;
+               uint8_t* row = pixels + y * rBytes;
+-              for (int x = 0; x < w; x += 4) {
++              uint8_t* row_up = row - rBytes;
++              uint8_t* row_dn = row + rBytes;
++              for (int x = 1; x < w - 1; ++x) {
++                if (((x + sx) & 3) != 0)
++                  continue;
+                 uint8_t* p = row + x * 4;
+-                if (p[3] > 10) {
+-                  int shift = ((((x + sx) * 31 + (y + sy) * 17) ^ seed_int) % 3) - 1;
+-                  int val = static_cast<int>(p[0]) + shift;
+-                  p[0] = static_cast<uint8_t>(std::clamp(val, 0, 255));
++                if (p[3] != 255)
++                  continue;
++                const uint8_t* l = p - 4;
++                const uint8_t* r = p + 4;
++                const uint8_t* u = row_up + x * 4;
++                const uint8_t* d = row_dn + x * 4;
++                if ((px_diff(p, l) && px_diff(p, r)) ||
++                    (px_diff(p, u) && px_diff(p, d))) {
++                  uint8_t bit = static_cast<uint8_t>(
++                      ((((x + sx) * 31 + (y + sy) * 17) ^ seed_int) >> 1) & 1);
++                  p[1] = static_cast<uint8_t>((p[1] & 0xFEu) | bit);
+                 }
+               }
+             }
+diff --git a/third_party/blink/renderer/modules/mediastream/media_devices.cc b/third_party/blink/renderer/modules/mediastream/media_devices.cc
+index cbdf6f2..0ed425e 100644
+--- a/third_party/blink/renderer/modules/mediastream/media_devices.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_devices.cc
+@@ -7,7 +7,11 @@
+ #include <algorithm>
+ #include <utility>
+ 
++#include "base/base64url.h"
++#include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/json/json_reader.h"
++#include "base/values.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/notreached.h"
+ #include "base/strings/strcat.h"
+@@ -531,6 +535,67 @@ ScriptPromise<IDLSequence<MediaDeviceInfo>> MediaDevices::enumerateDevices(
+       kEnumerateDevicesTimeout);
+   const auto promise = result_tracker->Promise();
+ 
++  if (auto* cmd = base::CommandLine::ForCurrentProcess();
++      cmd && cmd->HasSwitch("fingerprint-media-devices")) {
++    std::string encoded =
++        cmd->GetSwitchValueASCII("fingerprint-media-devices");
++    std::string json;
++    if (encoded.size() <= 512 * 1024 &&
++        base::Base64UrlDecode(encoded,
++                              base::Base64UrlDecodePolicy::IGNORE_PADDING,
++                              &json)) {
++      auto parsed = base::JSONReader::Read(json, base::JSON_PARSE_RFC, 32);
++      if (parsed && parsed->is_list()) {
++        MediaDeviceInfoVector media_devices;
++        bool has_nonempty_input = false;
++        for (const base::Value& entry : parsed->GetList()) {
++          if (!entry.is_dict()) {
++            continue;
++          }
++          const base::DictValue& d = entry.GetDict();
++          const std::string* dev_id = d.FindString("d");
++          if (!dev_id) dev_id = d.FindString("deviceId");
++          const std::string* kind = d.FindString("k");
++          if (!kind) kind = d.FindString("kind");
++          const std::string* label = d.FindString("l");
++          if (!label) label = d.FindString("label");
++          const std::string* grp_id = d.FindString("g");
++          if (!grp_id) grp_id = d.FindString("groupId");
++          if (!kind) {
++            continue;
++          }
++          mojom::blink::MediaDeviceType device_type =
++              mojom::blink::MediaDeviceType::kMediaAudioOutput;
++          if (*kind == "audioinput") {
++            device_type = mojom::blink::MediaDeviceType::kMediaAudioInput;
++          } else if (*kind == "videoinput") {
++            device_type = mojom::blink::MediaDeviceType::kMediaVideoInput;
++          } else if (*kind != "audiooutput") {
++            continue;
++          }
++          String s_id = String::FromUtf8(dev_id ? *dev_id : "");
++          String s_lbl = String::FromUtf8(label ? *label : "");
++          String s_grp = String::FromUtf8(grp_id ? *grp_id : "");
++          if (device_type == mojom::blink::MediaDeviceType::kMediaAudioInput ||
++              device_type == mojom::blink::MediaDeviceType::kMediaVideoInput) {
++            if (!s_id.empty()) {
++              has_nonempty_input = true;
++            }
++            media_devices.push_back(MakeGarbageCollected<InputDeviceInfo>(
++                s_id, s_lbl, s_grp, device_type));
++          } else {
++            media_devices.push_back(MakeGarbageCollected<MediaDeviceInfo>(
++                s_id, s_lbl, s_grp, device_type));
++          }
++        }
++        ReportCompletedEnumerateDevices(has_nonempty_input);
++        result_tracker->Resolve(media_devices);
++        tracer->End();
++        return promise;
++      }
++    }
++  }
++
+   SendLogMessage(base::StringPrintf(
+       "enumerateDevices({result_tracker=%p}, "
+       "{request_audio_input_capabilities=%s})",
+diff --git a/third_party/blink/renderer/modules/speech/speech_synthesis.cc b/third_party/blink/renderer/modules/speech/speech_synthesis.cc
+index 891a815..c52f0bd 100644
+--- a/third_party/blink/renderer/modules/speech/speech_synthesis.cc
++++ b/third_party/blink/renderer/modules/speech/speech_synthesis.cc
+@@ -27,6 +27,10 @@
+ 
+ #include <tuple>
+ 
++#include "base/base64url.h"
++#include "base/command_line.h"
++#include "base/json/json_reader.h"
++#include "base/values.h"
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
+ #include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
+@@ -80,10 +84,69 @@ void SpeechSynthesis::CreateForTesting(
+ SpeechSynthesis::SpeechSynthesis(LocalDOMWindow& window)
+     : Supplement<LocalDOMWindow>(window),
+       receiver_(this, &window),
+-      mojom_synthesis_(&window) {}
++      mojom_synthesis_(&window) {
++  EnsureHyperionVoicesPopulated();
++}
++
++bool SpeechSynthesis::EnsureHyperionVoicesPopulated() {
++  if (has_hyperion_voices_) {
++    return true;
++  }
++  auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch("fingerprint-speech-voices")) {
++    return false;
++  }
++  std::string encoded = cmd->GetSwitchValueASCII("fingerprint-speech-voices");
++  std::string json;
++  if (encoded.empty() || encoded.size() > 512 * 1024 ||
++      !base::Base64UrlDecode(encoded,
++                            base::Base64UrlDecodePolicy::IGNORE_PADDING,
++                            &json)) {
++    return false;
++  }
++  auto parsed = base::JSONReader::Read(json, base::JSON_PARSE_RFC, 32);
++  if (!parsed || !parsed->is_list()) {
++    return false;
++  }
++  voice_list_.clear();
++  for (const base::Value& entry : parsed->GetList()) {
++    if (!entry.is_dict()) {
++      continue;
++    }
++    const base::DictValue& d = entry.GetDict();
++    const std::string* name = d.FindString("n");
++    if (!name) name = d.FindString("name");
++    if (!name || name->empty()) {
++      continue;
++    }
++    const std::string* lang = d.FindString("l");
++    if (!lang) lang = d.FindString("lang");
++    bool is_local = true;
++    if (d.FindBool("r").value_or(false) || d.FindInt("r").value_or(0) != 0) {
++      is_local = false;
++    } else if (auto local_opt = d.FindBool("local")) {
++      is_local = *local_opt;
++    }
++    auto mojom_voice = mojom::blink::SpeechSynthesisVoice::New();
++    String s_name = String::FromUtf8(*name);
++    mojom_voice->voice_uri = s_name;
++    mojom_voice->name = s_name;
++    mojom_voice->lang =
++        String::FromUtf8((lang && !lang->empty()) ? *lang : "en-US");
++    mojom_voice->is_local_service = is_local;
++    mojom_voice->is_default = voice_list_.empty();
++    voice_list_.push_back(
++        MakeGarbageCollected<SpeechSynthesisVoice>(std::move(mojom_voice)));
++  }
++  has_hyperion_voices_ = true;
++  return true;
++}
+ 
+ void SpeechSynthesis::OnSetVoiceList(
+     Vector<mojom::blink::SpeechSynthesisVoicePtr> mojom_voices) {
++  if (EnsureHyperionVoicesPopulated()) {
++    return;
++  }
+   voice_list_.clear();
+   for (auto& mojom_voice : mojom_voices) {
+     voice_list_.push_back(
+@@ -93,6 +156,9 @@ void SpeechSynthesis::OnSetVoiceList(
+ }
+ 
+ const HeapVector<Member<SpeechSynthesisVoice>>& SpeechSynthesis::getVoices() {
++  if (EnsureHyperionVoicesPopulated()) {
++    return voice_list_;
++  }
+   // Kick off initialization here to ensure voice list gets populated.
+   std::ignore = TryEnsureMojomSynthesis();
+   return voice_list_;
+diff --git a/third_party/blink/renderer/modules/speech/speech_synthesis.h b/third_party/blink/renderer/modules/speech/speech_synthesis.h
+index 0199d00..986f65d 100644
+--- a/third_party/blink/renderer/modules/speech/speech_synthesis.h
++++ b/third_party/blink/renderer/modules/speech/speech_synthesis.h
+@@ -126,6 +126,7 @@ class MODULES_EXPORT SpeechSynthesis final
+ 
+   void SetMojomSynthesisForTesting(
+       mojo::PendingRemote<mojom::blink::SpeechSynthesis>);
++  bool EnsureHyperionVoicesPopulated();
+   mojom::blink::SpeechSynthesis* TryEnsureMojomSynthesis();
+ 
+   HeapMojoReceiver<mojom::blink::SpeechSynthesisVoiceListObserver,
+@@ -135,6 +136,7 @@ class MODULES_EXPORT SpeechSynthesis final
+   HeapVector<Member<SpeechSynthesisVoice>> voice_list_;
+   HeapDeque<Member<SpeechSynthesisUtterance>> utterance_queue_;
+   bool is_paused_ = false;
++  bool has_hyperion_voices_ = false;
+ 
+   // EventTarget
+   const AtomicString& InterfaceName() const override;
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+index 237d510..2af114b 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -5735,8 +5735,8 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
+     ContextGL()->ReadPixels(x, y, width, height, format, type, data);
+   }
+ 
+-  if (format == GL_RGBA && type == GL_UNSIGNED_BYTE && width > 0 && height > 0 &&
+-      data && !buffer.has_value()) {
++  if (format == GL_RGBA && type == GL_UNSIGNED_BYTE && width >= 16 &&
++      height >= 16 && data && !buffer.has_value()) {
+     auto* cmd = base::CommandLine::ForCurrentProcess();
+     double seed_val = 0.0;
+     if (cmd && cmd->HasSwitch("fingerprint-canvas-seed") &&
+@@ -5749,17 +5749,28 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
+       if (expected_bytes.IsValid() &&
+           expected_bytes.ValueOrDie() <= buffer_size.ValueOrDie()) {
+         int seed_int = static_cast<int>(std::abs(seed_val) * 1000000.0);
+-        for (GLsizei ry = 0; ry < height; ry += 4) {
+-          for (GLsizei rx = 0; rx < width; rx += 4) {
++        auto px_diff = [](const uint8_t* a, const uint8_t* b) {
++          return a[0] != b[0] || a[1] != b[1] || a[2] != b[2] || a[3] != b[3];
++        };
++        const size_t row_stride = static_cast<size_t>(width) * 4u;
++        for (GLsizei ry = 4; ry < height - 1; ry += 4) {
++          for (GLsizei rx = 4; rx < width - 1; rx += 4) {
+             size_t idx =
+                 (static_cast<size_t>(ry) * static_cast<size_t>(width) +
+                  static_cast<size_t>(rx)) *
+                 4u;
+             uint8_t* px = UNSAFE_TODO(data + idx);
+-            if (px[3] > 10) {
+-              int shift = (((rx * 31 + ry * 17) ^ seed_int) % 3) - 1;
+-              int val = static_cast<int>(px[0]) + shift;
+-              px[0] = static_cast<uint8_t>(std::clamp(val, 0, 255));
++            if (px[3] != 255) {
++              continue;
++            }
++            const uint8_t* l = UNSAFE_TODO(px - 4);
++            const uint8_t* r = UNSAFE_TODO(px + 4);
++            const uint8_t* u = UNSAFE_TODO(px - row_stride);
++            const uint8_t* d = UNSAFE_TODO(px + row_stride);
++            if ((px_diff(px, l) && px_diff(px, r)) ||
++                (px_diff(px, u) && px_diff(px, d))) {
++              uint8_t bit = static_cast<uint8_t>((((rx * 31 + ry * 17) ^ seed_int) >> 1) & 1);
++              px[1] = static_cast<uint8_t>((px[1] & 0xFEu) | bit);
+             }
+           }
+         }
+diff --git a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+index 3577679..6332e4f 100644
+--- a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+@@ -31,9 +31,14 @@
+ #include <unicode/locid.h>
+ 
+ #include <memory>
++#include <set>
++#include <string>
+ #include <utility>
+ 
+ #include "base/check_op.h"
++#include "base/command_line.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/notreached.h"
+ #include "base/strings/string_view_util.h"
+@@ -310,11 +315,63 @@ sk_sp<SkTypeface> FontCache::CreateTypeface(
+ }
+ 
+ #if !BUILDFLAG(IS_WIN)
++namespace {
++
++const std::set<std::string>* HyperionAllowedFontFamilies() {
++  DEFINE_THREAD_SAFE_STATIC_LOCAL(
++      const std::set<std::string>, allowed, (([]() {
++        std::set<std::string> res;
++        if (base::CommandLine::InitializedForCurrentProcess()) {
++          if (auto* cmd = base::CommandLine::ForCurrentProcess();
++              cmd && cmd->HasSwitch("fingerprint-fonts")) {
++            std::string raw = cmd->GetSwitchValueASCII("fingerprint-fonts");
++            for (const std::string& token : base::SplitString(
++                     raw, ",", base::TRIM_WHITESPACE,
++                     base::SPLIT_WANT_NONEMPTY)) {
++              res.insert(base::ToLowerASCII(token));
++            }
++          }
++        }
++        return res;
++      })()));
++  return allowed.empty() ? nullptr : &allowed;
++}
++
++bool HyperionIsAllowedFontFamily(const AtomicString& family) {
++  const std::set<std::string>* allowed = HyperionAllowedFontFamilies();
++  if (!allowed) {
++    return true;
++  }
++  if (family.empty()) {
++    return true;
++  }
++  std::string lower = base::ToLowerASCII(family.Utf8());
++  if (lower == "sans" || lower == "sans-serif" || lower == "serif" ||
++      lower == "monospace" || lower == "cursive" || lower == "fantasy" ||
++      lower == "system-ui" || lower == "ui-sans-serif" ||
++      lower == "ui-serif" || lower == "ui-monospace" ||
++      lower == "ui-rounded" || lower == "-webkit-body" ||
++      lower == "-webkit-standard" || lower == "emoji" || lower == "math" ||
++      lower == "fangsong" || lower == "noto color emoji" ||
++      lower == "noto color emoji compat") {
++    return true;
++  }
++  return allowed->contains(lower);
++}
++
++}  // namespace
++
+ const FontPlatformData* FontCache::CreateFontPlatformData(
+     const FontDescription& font_description,
+     const FontFaceCreationParams& creation_params,
+     float font_size,
+     AlternateFontName alternate_name) {
++  if (alternate_name != AlternateFontName::kLastResort &&
++      creation_params.CreationType() == kCreateFontByFamily &&
++      !HyperionIsAllowedFontFamily(creation_params.Family())) {
++    return nullptr;
++  }
++
+   std::string name;
+ 
+   sk_sp<SkTypeface> typeface;
+diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+index ef1d5ac..dba8d04 100644
+--- a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+@@ -78,15 +78,30 @@ void ApplyHyperionCanvasNoise(SkPixmap& pixmap, double seed_val) {
+   uint8_t* pixels = static_cast<uint8_t*>(pixmap.writable_addr());
+   int w = pixmap.width();
+   int h = pixmap.height();
++  if (w < 16 || h < 16) {
++    return;
++  }
+   size_t rBytes = pixmap.rowBytes();
+-  for (int y = 0; y < h; y += 4) {
++  auto px_diff = [](const uint8_t* a, const uint8_t* b) {
++    return a[0] != b[0] || a[1] != b[1] || a[2] != b[2] || a[3] != b[3];
++  };
++  for (int y = 4; y < h - 1; y += 4) {
+     uint8_t* row = pixels + y * rBytes;
+-    for (int x = 0; x < w; x += 4) {
++    uint8_t* row_up = row - rBytes;
++    uint8_t* row_dn = row + rBytes;
++    for (int x = 4; x < w - 1; x += 4) {
+       uint8_t* p = row + x * 4;
+-      if (p[3] > 10) {
+-        int shift = (((x * 31 + y * 17) ^ seed_int) % 3) - 1;
+-        int val = static_cast<int>(p[0]) + shift;
+-        p[0] = static_cast<uint8_t>(std::clamp(val, 0, 255));
++      if (p[3] != 255) {
++        continue;
++      }
++      const uint8_t* l = p - 4;
++      const uint8_t* r = p + 4;
++      const uint8_t* u = row_up + x * 4;
++      const uint8_t* d = row_dn + x * 4;
++      if ((px_diff(p, l) && px_diff(p, r)) ||
++          (px_diff(p, u) && px_diff(p, d))) {
++        uint8_t bit = static_cast<uint8_t>((((x * 31 + y * 17) ^ seed_int) >> 1) & 1);
++        p[1] = static_cast<uint8_t>((p[1] & 0xFEu) | bit);
+       }
+     }
+   }
+diff --git a/third_party/blink/renderer/platform/language.cc b/third_party/blink/renderer/platform/language.cc
+index 238920d..2e6ff52 100644
+--- a/third_party/blink/renderer/platform/language.cc
++++ b/third_party/blink/renderer/platform/language.cc
+@@ -25,6 +25,8 @@
+ 
+ #include "third_party/blink/renderer/platform/language.h"
+ 
++#include "base/command_line.h"
++#include "base/containers/span.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/renderer/platform/text/platform_locale.h"
+ #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
+@@ -91,10 +93,34 @@ void OverrideUserPreferredLanguagesForTesting(
+   Locale::ResetDefaultLocale();
+ }
+ 
++const AtomicString& HyperionLocaleLanguage() {
++  DEFINE_THREAD_SAFE_STATIC_LOCAL(
++      const AtomicString, fp_language, (([]() {
++        if (base::CommandLine::InitializedForCurrentProcess()) {
++          if (auto* cmd = base::CommandLine::ForCurrentProcess();
++              cmd && cmd->HasSwitch("fingerprint-locale")) {
++            String raw =
++                String::FromUtf8(cmd->GetSwitchValueASCII("fingerprint-locale"));
++            String canonicalized = CanonicalizeLanguageIdentifier(raw);
++            if (!canonicalized.empty() && canonicalized.Is8Bit()) {
++              StringImpl* impl = StringImpl::CreateStatic(
++                  base::as_chars(canonicalized.Span8()));
++              return AtomicString(impl);
++            }
++          }
++        }
++        return AtomicString();
++      })()));
++  return fp_language;
++}
++
+ AtomicString DefaultLanguage() {
+   Vector<AtomicString>& override = PreferredLanguagesOverride();
+   if (!override.empty())
+     return override[0];
++  const AtomicString& fp_lang = HyperionLocaleLanguage();
++  if (!fp_lang.empty())
++    return fp_lang;
+   return PlatformLanguage();
+ }
+ 
+@@ -103,6 +129,14 @@ Vector<AtomicString> UserPreferredLanguages() {
+   if (!override.empty())
+     return override;
+ 
++  const AtomicString& fp_lang = HyperionLocaleLanguage();
++  if (!fp_lang.empty()) {
++    Vector<AtomicString> languages;
++    languages.ReserveInitialCapacity(1);
++    languages.push_back(fp_lang);
++    return languages;
++  }
++
+   Vector<AtomicString> languages;
+   languages.ReserveInitialCapacity(1);
+   languages.push_back(PlatformLanguage());

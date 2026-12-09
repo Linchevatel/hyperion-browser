@@ -90,7 +90,8 @@ jobs:
           for PATCH_FILE in \
             "${GITHUB_WORKSPACE}/patches/hyperion_core_fingerprint.patch" \
             "${GITHUB_WORKSPACE}/patches/hyperion_webgl_presets.patch" \
-            "${GITHUB_WORKSPACE}/patches/hyperion_stage2_antidetect.patch"; do
+            "${GITHUB_WORKSPACE}/patches/hyperion_stage2_antidetect.patch" \
+            "${GITHUB_WORKSPACE}/patches/hyperion_stage3_antidetect.patch"; do
             [ -f "$PATCH_FILE" ] || continue
             git apply --check "$PATCH_FILE"
             git apply "$PATCH_FILE"
@@ -197,7 +198,8 @@ jobs:
           for PATCH_FILE in \
             "${GITHUB_WORKSPACE}/patches/hyperion_core_fingerprint.patch" \
             "${GITHUB_WORKSPACE}/patches/hyperion_webgl_presets.patch" \
-            "${GITHUB_WORKSPACE}/patches/hyperion_stage2_antidetect.patch"; do
+            "${GITHUB_WORKSPACE}/patches/hyperion_stage2_antidetect.patch" \
+            "${GITHUB_WORKSPACE}/patches/hyperion_stage3_antidetect.patch"; do
             [ -f "$PATCH_FILE" ] || continue
             git apply --check "$PATCH_FILE"
             git apply "$PATCH_FILE"
@@ -302,7 +304,8 @@ jobs:
           for PATCH_FILE in \
             "${GITHUB_WORKSPACE}/patches/hyperion_core_fingerprint.patch" \
             "${GITHUB_WORKSPACE}/patches/hyperion_webgl_presets.patch" \
-            "${GITHUB_WORKSPACE}/patches/hyperion_stage2_antidetect.patch"; do
+            "${GITHUB_WORKSPACE}/patches/hyperion_stage2_antidetect.patch" \
+            "${GITHUB_WORKSPACE}/patches/hyperion_stage3_antidetect.patch"; do
             [ -f "$PATCH_FILE" ] || continue
             git apply --check "$PATCH_FILE"
             git apply "$PATCH_FILE"
@@ -419,5 +422,5 @@ jobs:
           body: |
             ## Hyperion Patched Chromium Core `${{ needs.resolve.outputs.full }}`
 
-            Compiled from Chromium source with `hyperion_core_fingerprint.patch` + `hyperion_webgl_presets.patch`.
+            Compiled from Chromium source with `hyperion_core_fingerprint.patch` + `hyperion_webgl_presets.patch` + `hyperion_stage2_antidetect.patch` + `hyperion_stage3_antidetect.patch`.
             Each archive includes `hyperion-engine.json` (`patched: true`) and is verified via `SHA256SUMS.txt`.
