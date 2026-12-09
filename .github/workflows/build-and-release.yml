@@ -126,14 +126,18 @@ jobs:
             cat > "$OUT_DIR/args.gn" << 'EOF'
           is_official_build = true
           is_debug = false
+          dcheck_always_on = false
+          is_component_build = false
           symbol_level = 0
-          enable_nacl = false
           blink_symbol_level = 0
           v8_symbol_level = 0
           chrome_pgo_phase = 0
           use_thin_lto = false
           use_lld = true
           is_chrome_branded = false
+          treat_warnings_as_errors = false
+          proprietary_codecs = true
+          ffmpeg_branding = "Chrome"
           safe_browsing_mode = 0
           enable_reporting = false
           enable_background_mode = false
@@ -191,9 +195,131 @@ jobs:
             dist/*.deb
             dist/*.rpm
 
+  # ── Windows Core: cross-compile patched Chromium (artifact only, no core tag) ─
+  build-chromium-win:
+    name: Build Patched Chromium (Windows x64 Cross-Compile)
+    runs-on: [self-hosted, Linux, chromium-builder]
+    timeout-minutes: 600
+    env:
+      PATH: /opt/depot_tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      CHROMIUM_BUILD_DIR: /build/chromium
+      CHROMIUM_WIN_WORK_DIR: /build/chromium-win
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve Chromium Version
+        id: chromium_ver
+        run: |
+          VER=$(cat CHROMIUM_VERSION | tr -d '[:space:]')
+          SRC_VER="${VER%%-*}"
+          echo "full=$VER"    >> $GITHUB_OUTPUT
+          echo "src=$SRC_VER" >> $GITHUB_OUTPUT
+
+      - name: Verify Windows Cross-Compile SDK & Disk
+        run: |
+          test -d "$CHROMIUM_WIN_WORK_DIR"
+          test -d "${CHROMIUM_WIN_WORK_DIR}/winsdk"
+
+      - name: Sync & Apply Hyperion Fingerprint Patches
+        run: |
+          CHROMIUM_SRC="${CHROMIUM_BUILD_DIR:-/build/chromium}/src"
+          cd "$CHROMIUM_SRC"
+          LOCAL_VER=$(grep -E '^(MAJOR|MINOR|BUILD|PATCH)=' chrome/VERSION 2>/dev/null | cut -d'=' -f2 | paste -sd. - || true)
+          TARGET_VER="${{ steps.chromium_ver.outputs.src }}"
+          if [ -n "$TARGET_VER" ] && [ "$LOCAL_VER" != "$TARGET_VER" ]; then
+            DEPOT_TOOLS_WIN_TOOLCHAIN=0 gclient sync --with_branch_heads --reset --force \
+              --delete_unversioned_trees -r "src@$TARGET_VER"
+            DEPOT_TOOLS_WIN_TOOLCHAIN=0 gclient runhooks
+          fi
+          git checkout -- . 2>/dev/null || true
+          for PATCH_FILE in \
+            "${GITHUB_WORKSPACE}/patches/hyperion_core_fingerprint.patch" \
+            "${GITHUB_WORKSPACE}/patches/hyperion_webgl_presets.patch" \
+            "${GITHUB_WORKSPACE}/patches/hyperion_stage2_antidetect.patch" \
+            "${GITHUB_WORKSPACE}/patches/hyperion_stage3_antidetect.patch"; do
+            [ -f "$PATCH_FILE" ] || continue
+            git apply --check "$PATCH_FILE"
+            git apply "$PATCH_FILE"
+            echo "Applied: $(basename "$PATCH_FILE")"
+          done
+
+      - name: Configure & Compile Windows Chromium (Cross)
+        run: |
+          export PATH="/opt/depot_tools:$PATH"
+          CHROMIUM_SRC="${CHROMIUM_BUILD_DIR:-/build/chromium}/src"
+          OUT_DIR="${CHROMIUM_WIN_WORK_DIR}/out/ReleaseWin"
+          if [ "${{ inputs.force_rebuild_chromium }}" = "true" ]; then
+            rm -rf "$OUT_DIR"
+          fi
+          ln -sfn "${CHROMIUM_WIN_WORK_DIR}/winsdk" "${CHROMIUM_SRC}/winsdk"
+          if [ -f "${CHROMIUM_WIN_WORK_DIR}/winsdk/env.sh" ]; then
+            # shellcheck disable=SC1091
+            source "${CHROMIUM_WIN_WORK_DIR}/winsdk/env.sh"
+          elif [ -f "${CHROMIUM_SRC}/build/win_toolchain.json" ]; then
+            export DEPOT_TOOLS_WIN_TOOLCHAIN=1
+          else
+            export DEPOT_TOOLS_WIN_TOOLCHAIN=0
+            export WINDOWSSDKDIR="${CHROMIUM_WIN_WORK_DIR}/winsdk"
+          fi
+          if [ ! -f "$OUT_DIR/args.gn" ]; then
+            mkdir -p "$OUT_DIR"
+            cat > "$OUT_DIR/args.gn" << 'EOF'
+          target_os = "win"
+          target_cpu = "x64"
+          is_official_build = true
+          is_debug = false
+          dcheck_always_on = false
+          is_component_build = false
+          symbol_level = 0
+          blink_symbol_level = 0
+          v8_symbol_level = 0
+          chrome_pgo_phase = 0
+          use_thin_lto = false
+          is_chrome_branded = false
+          treat_warnings_as_errors = false
+          proprietary_codecs = true
+          ffmpeg_branding = "Chrome"
+          google_api_key = ""
+          google_default_client_id = ""
+          google_default_client_secret = ""
+          EOF
+            cd "$CHROMIUM_SRC"
+            gn gen "$OUT_DIR"
+          fi
+          cd "$CHROMIUM_SRC"
+          autoninja -C "$OUT_DIR" chrome
+
+      - name: Package Windows Chromium Core
+        run: |
+          OUT_DIR="${CHROMIUM_WIN_WORK_DIR}/out/ReleaseWin"
+          PKG_DIR="$RUNNER_TEMP/core-windows"
+          node scripts/package_chromium_core.js \
+            --out-dir="$OUT_DIR" \
+            --platform=win64 \
+            --version="${{ steps.chromium_ver.outputs.full }}" \
+            --output-dir="$PKG_DIR"
+          ls -lh "$PKG_DIR"
+
+      - name: Upload Windows Chromium Core Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chromium-core-windows
+          retention-days: 1
+          path: ${{ runner.temp }}/core-windows/*.zip
+
   # ── Windows: package Hyperion (.exe NSIS & Portable) ───────────────────
   build-windows:
     name: Build Hyperion Windows (.exe)
+    needs: build-chromium-win
     runs-on: windows-latest
     timeout-minutes: 60
 
@@ -212,14 +338,19 @@ jobs:
       - name: Install NPM Dependencies
         run: npm install
 
-      - name: Download Bundled Chromium Core (Windows)
+      - name: Download Windows Chromium Core Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: chromium-core-windows
+          path: _core-win/
+
+      - name: Stage Bundled Chromium Core (Windows)
         shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HYPERION_REQUIRE_PATCHED: ${{ inputs.require_patched_engine == true && '1' || '0' }}
         run: |
-          VER=$(cat CHROMIUM_VERSION | tr -d '[:space:]')
-          node scripts/download_engine.js --platform=win64 --version="$VER"
+          ARCHIVE=$(find _core-win -maxdepth 2 -name '*.zip' | head -n 1)
+          test -n "$ARCHIVE"
+          node scripts/download_engine.js --platform=win64 --archive="$ARCHIVE" --require-patched
+          rm -rf _core-win
 
       - name: Build Windows Installers (.exe)
         env:
